@@ -418,14 +418,6 @@ fn unlock_script(
         Step::ok(sequence(
             session,
             sequence_id + 2,
-            vec![Operation::ReleaseLockOwner(LockOwner {
-                client_id: if session == 2 { 2 } else { 1 },
-                owner: b"lock-owner".to_vec(),
-            })],
-        )),
-        Step::ok(sequence(
-            session,
-            sequence_id + 3,
             vec![
                 Operation::PutFh(handle),
                 Operation::Close {

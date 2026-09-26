@@ -17,6 +17,8 @@ set -euo pipefail
 : "${NFS_EXPORT_OPTIONS:=*(rw,sync,no_subtree_check,no_root_squash,fsid=0,insecure)}"
 : "${MOUNTD_PORT:=20048}"
 : "${STATD_PORT:=32765}"
+: "${LOCKD_PORT:=32768}"
+: "${LOCKD_GRACE_TIME:=1}"
 : "${STATD_OUTGOING_PORT:=32766}"
 : "${NFSV4_GRACE_TIME:=1}"
 : "${NFSV4_LEASE_TIME:=10}"
@@ -50,7 +52,10 @@ printf '%s %s\n' "$NFS_EXPORT_DIR" "$NFS_EXPORT_OPTIONS" > /etc/exports
 
 rpcbind -w
 rpc.statd --port "$STATD_PORT" --outgoing-port "$STATD_OUTGOING_PORT" || true
-rpc.nfsd "$NFSD_THREADS"
+printf '%s\n' "$LOCKD_GRACE_TIME" > /proc/sys/fs/nfs/nlm_grace_period 2>/dev/null || true
+printf '%s\n' "$LOCKD_PORT" > /proc/sys/fs/nfs/nlm_tcpport 2>/dev/null || true
+printf '%s\n' "$LOCKD_PORT" > /proc/sys/fs/nfs/nlm_udpport 2>/dev/null || true
+rpc.nfsd --udp "$NFSD_THREADS"
 exportfs -rav
 printf 'Y\n' > /proc/fs/nfsd/v4_end_grace 2>/dev/null || true
 
@@ -61,6 +66,6 @@ SCRIPT
 chmod +x /usr/local/bin/nfs-entrypoint
 EOF
 
-EXPOSE 111/tcp 111/udp 2049/tcp 2049/udp 20048/tcp 20048/udp 32765/tcp 32765/udp
+EXPOSE 111/tcp 111/udp 2049/tcp 2049/udp 20048/tcp 20048/udp 32765/tcp 32765/udp 32768/tcp 32768/udp
 
 ENTRYPOINT ["/usr/local/bin/nfs-entrypoint"]

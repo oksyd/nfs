@@ -72,6 +72,7 @@ pub use crate::v4::client::{
 pub struct ClientBuilder {
     host: String,
     auth: AuthSys,
+    gss_auth: Option<crate::rpcsec_gss::GssConfig>,
     timeout: Option<Duration>,
     port: u16,
     owner_id: Vec<u8>,
@@ -82,8 +83,11 @@ pub struct ClientBuilder {
     dir_size: u32,
     max_dir_entries: usize,
     max_minor_version: u32,
+    exchange_flags: u32,
     retry_policy: RetryPolicy,
     automatic_lease_renewal: bool,
+    callback: Option<(CallbackClient, u32)>,
+    managed_delegations: bool,
 }
 
 impl ClientBuilder {
@@ -96,6 +100,7 @@ impl ClientBuilder {
             client_owner_verifier: verifier_from_time(),
             host,
             auth: AuthSys::current(),
+            gss_auth: None,
             timeout: Some(Duration::from_secs(30)),
             port: NFS4_PORT,
             read_size: DEFAULT_IO_SIZE,
@@ -103,15 +108,32 @@ impl ClientBuilder {
             dir_size: DEFAULT_DIR_SIZE,
             max_dir_entries: NFS4_MAX_DIR_ENTRIES,
             max_minor_version: NFS4_MINOR_VERSION_LATEST,
+            exchange_flags: EXCHGID4_FLAG_USE_NON_PNFS,
             retry_policy: RetryPolicy::default(),
             automatic_lease_renewal: false,
+            callback: None,
+            managed_delegations: false,
         }
     }
 
     /// Sets AUTH_SYS credentials for RPC calls.
     pub fn auth_sys(mut self, auth: AuthSys) -> Self {
         self.auth = auth;
+        self.gss_auth = None;
         self
+    }
+
+    /// Uses RPCSEC_GSS authentication and the configured integrity/privacy service.
+    pub fn gss_auth(mut self, config: crate::rpcsec_gss::GssConfig) -> Self {
+        self.gss_auth = Some(config);
+        self
+    }
+
+    fn rpc_auth(&self) -> Auth {
+        self.gss_auth
+            .clone()
+            .map(Auth::Gss)
+            .unwrap_or_else(|| Auth::sys(self.auth.clone()))
     }
 
     /// Sets socket connect/read/write timeout.
@@ -177,11 +199,21 @@ impl ClientBuilder {
 
     /// Sets the highest NFSv4 minor version the client may negotiate.
     ///
-    /// The session client supports NFSv4.1 and NFSv4.2. By default it tries
-    /// NFSv4.2 first and falls back to NFSv4.1 when the server rejects the
-    /// newer minor version.
+    /// The client supports NFSv4.0, NFSv4.1, and NFSv4.2. By default it tries
+    /// newer minor versions first and falls back when the server rejects them.
     pub fn max_minor_version(mut self, minor_version: u32) -> Self {
         self.max_minor_version = minor_version;
+        self
+    }
+
+    /// Advertises support for pNFS metadata servers during client registration.
+    pub fn pnfs(mut self, enabled: bool) -> Self {
+        self.exchange_flags = EXCHGID4_FLAG_USE_NON_PNFS
+            | if enabled {
+                EXCHGID4_FLAG_USE_PNFS_MDS
+            } else {
+                0
+            };
         self
     }
 
@@ -192,6 +224,24 @@ impl ClientBuilder {
     /// operation; it cannot guarantee lock recovery after the grace period ends.
     pub fn automatic_lease_renewal(mut self, enabled: bool) -> Self {
         self.automatic_lease_renewal = enabled;
+        self
+    }
+
+    /// Enables read-delegation callbacks, automatic returns, and lease renewal.
+    ///
+    /// Uses a separate callback connection and control connection. Data remains
+    /// uncached. Write delegations are returned immediately. Cannot be combined
+    /// with a caller-supplied callback endpoint.
+    pub fn managed_delegations(mut self, enabled: bool) -> Self {
+        self.managed_delegations = enabled;
+        self
+    }
+
+    /// Advertises an NFSv4.0 callback service started by the caller.
+    ///
+    /// The callback endpoint must remain available while delegations are held.
+    pub fn callback(mut self, callback: CallbackClient, callback_ident: u32) -> Self {
+        self.callback = Some((callback, callback_ident));
         self
     }
 
@@ -215,6 +265,7 @@ impl ClientBuilder {
 pub struct Client {
     rpc: RpcClient,
     locks: LockRegistry,
+    delegations: Option<super::delegation::Runtime>,
     recovery_pending: bool,
     lease_renewal: Option<super::lease::TokioLease>,
     builder: ClientBuilder,
@@ -222,6 +273,7 @@ pub struct Client {
     session_id: SessionId,
     sequence_id: u32,
     open_seqid: u32,
+    v40_owners: crate::v4::client::V40Owners,
     open_owner: Vec<u8>,
     minor_version: u32,
     max_operations: usize,
@@ -244,6 +296,16 @@ impl Client {
     /// Creates a builder for the given server host.
     pub fn builder(host: impl Into<String>) -> ClientBuilder {
         ClientBuilder::new(host)
+    }
+
+    /// Returns the server-assigned client identifier.
+    pub fn client_id(&self) -> u64 {
+        self.client_id
+    }
+
+    /// Returns the session identifier, or `None` for NFSv4.0.
+    pub fn session_id(&self) -> Option<SessionId> {
+        (self.minor_version != 0).then_some(self.session_id)
     }
 
     /// Returns the negotiated NFSv4 minor version.
@@ -708,70 +770,87 @@ impl Client {
         response_set_ssv(&response)
     }
 
-    async fn recover_session(&mut self) -> Result<()> {
-        // Keep this set across awaits: cancellation must not expose the old session.
-        self.recovery_pending = true;
-        let _ = self.stop_lease_renewal().await;
-        let mut retry = 0;
-        let mut rebuilt = loop {
-            match Self::connect_session(self.builder.clone(), false).await {
-                Ok(client) => break client,
-                Err(err) if err.is_transport_failure() => {
-                    let Some(delay) = self.retry_policy.delay_for_retry(retry) else {
-                        return Err(err);
-                    };
-                    retry += 1;
-                    ::tokio::time::sleep(delay).await;
-                }
-                Err(err) => return Err(err),
-            }
-        };
-        rebuilt.locks = self.locks.clone();
-        let same_client = rebuilt.client_id == self.client_id;
-        if same_client {
-            rebuilt.open_seqid = self.open_seqid;
-        }
-        let mut states = self.locks.snapshot();
-        for (index, state) in states.iter_mut().enumerate() {
-            if state.lost.is_some() {
-                continue;
-            }
-            let recovered = if state.client_id == rebuilt.client_id {
-                rebuilt
-                    .check_recovered_lock(state)
+    // Recovery includes connection, lease, and lock setup. Keep that infrequent
+    // state machine out of every normal operation's inline future; otherwise
+    // debug builds of callers with many awaits can exhaust a 2 MiB thread stack.
+    fn recover_session(
+        &mut self,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            // Keep this set across awaits: cancellation must not expose the old session.
+            self.recovery_pending = true;
+            let _ = self.stop_lease_renewal().await;
+            let _ = self.stop_managed_delegations().await;
+            let mut retry = 0;
+            let mut rebuilt = loop {
+                match Self::connect_session_minor(self.builder.clone(), self.minor_version, false)
                     .await
-                    .map(|()| state.clone())
-            } else {
-                rebuilt.reclaim_lock(state).await
-            };
-            match recovered {
-                Ok(new_state) => *state = new_state,
-                Err(Error::NfsV4 { status, .. })
-                    if status.indicates_lost_state()
-                        || matches!(
-                            status,
-                            Status::Stale | Status::FhExpired | Status::BadHandle | Status::NoEnt
-                        ) =>
                 {
-                    state.lost = Some(status);
+                    Ok(client) => break client,
+                    Err(err) if err.is_transport_failure() => {
+                        let Some(delay) = self.retry_policy.delay_for_retry(retry) else {
+                            return Err(err);
+                        };
+                        retry += 1;
+                        ::tokio::time::sleep(delay).await;
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
+            };
+            rebuilt.locks = self.locks.clone();
+            let same_client = rebuilt.client_id == self.client_id;
+            if same_client {
+                rebuilt.open_seqid = self.open_seqid;
+                rebuilt.v40_owners = self.v40_owners.clone();
+                rebuilt.open_owner = self.open_owner.clone();
             }
-            // Preserve progress if a later reclaim or RECLAIM_COMPLETE is interrupted.
-            rebuilt.locks.restore(index, state.clone());
-        }
-        // RFC 8881 section 8.4.2.1: reclaim OPEN and LOCK before completing recovery.
-        let response = rebuilt
-            .recovery_compound(vec![Operation::ReclaimComplete { one_fs: false }])
-            .await?;
-        ensure_reclaim_complete(&response)?;
-        if self.root_fsinfo.is_some() {
-            rebuilt.refresh_recovered_fsinfo().await?;
-        }
-        rebuilt.start_lease_renewal().await?;
-        let old = std::mem::replace(self, rebuilt);
-        let _ = old.shutdown().await;
-        self.locks.ensure_valid()
+            let mut states = self.locks.snapshot();
+            for (index, state) in states.iter_mut().enumerate() {
+                if state.lost.is_some() {
+                    continue;
+                }
+                let recovered = if state.client_id == rebuilt.client_id {
+                    rebuilt
+                        .check_recovered_lock(state)
+                        .await
+                        .map(|()| state.clone())
+                } else {
+                    rebuilt.reclaim_lock(state).await
+                };
+                match recovered {
+                    Ok(new_state) => *state = new_state,
+                    Err(Error::NfsV4 { status, .. })
+                        if status.indicates_lost_state()
+                            || matches!(
+                                status,
+                                Status::Stale
+                                    | Status::FhExpired
+                                    | Status::BadHandle
+                                    | Status::NoEnt
+                            ) =>
+                    {
+                        state.lost = Some(status);
+                    }
+                    Err(err) => return Err(err),
+                }
+                // Preserve progress if a later reclaim or RECLAIM_COMPLETE is interrupted.
+                rebuilt.locks.restore(index, state.clone());
+            }
+            if rebuilt.minor_version != 0 {
+                // RFC 8881 section 8.4.2.1: reclaim OPEN and LOCK before completing recovery.
+                let response = rebuilt
+                    .recovery_compound(vec![Operation::ReclaimComplete { one_fs: false }])
+                    .await?;
+                ensure_reclaim_complete(&response)?;
+            }
+            if self.root_fsinfo.is_some() {
+                rebuilt.refresh_recovered_fsinfo().await?;
+            }
+            rebuilt.start_lease_renewal().await?;
+            let old = std::mem::replace(self, rebuilt);
+            let _ = old.shutdown().await;
+            self.locks.ensure_valid()
+        })
     }
 
     async fn refresh_recovered_fsinfo(&mut self) -> Result<()> {
@@ -828,6 +907,12 @@ impl Client {
     }
 
     async fn check_recovered_lock(&mut self, lock: &LockState) -> Result<()> {
+        if self.minor_version == 0 {
+            return self
+                .recovery_compound(vec![Operation::Renew(self.client_id)])
+                .await?
+                .ensure_ok();
+        }
         let response = self
             .recovery_compound(vec![Operation::TestStateIds(vec![
                 lock.open_stateid,
@@ -867,6 +952,12 @@ impl Client {
         }
         response.ensure_ok()?;
         let open = response_open(&response)?;
+        let open_stateid =
+            if self.minor_version == 0 && open.result_flags & OPEN4_RESULT_CONFIRM != 0 {
+                self.confirm_open(&lock.handle, open.stateid).await?
+            } else {
+                open.stateid
+            };
         if let Some(stateid) = validate_open_result(&open, self.minor_version)? {
             self.recovery_compound(vec![
                 Operation::PutFh(lock.handle.clone()),
@@ -885,7 +976,7 @@ impl Client {
                     length: lock.length,
                     locker: Locker::New {
                         open_seqid: self.current_open_seqid(),
-                        open_stateid: open.stateid,
+                        open_stateid,
                         lock_seqid: 1,
                         lock_owner: LockOwner {
                             client_id: self.client_id,
@@ -901,7 +992,7 @@ impl Client {
         match response.ensure_ok().and_then(|()| response_lock(&response)) {
             Ok(lock_stateid) => Ok(LockState {
                 client_id: self.client_id,
-                open_stateid: open.stateid,
+                open_stateid,
                 lock_stateid,
                 lock_seqid: 2,
                 ..lock.clone()
@@ -912,7 +1003,7 @@ impl Client {
                         Operation::PutFh(lock.handle.clone()),
                         Operation::Close {
                             seqid: self.current_open_seqid(),
-                            stateid: open.stateid,
+                            stateid: open_stateid,
                         },
                     ])
                     .await;
@@ -927,22 +1018,28 @@ impl Client {
         validate_session_compound_operation_count(operations.len(), self.max_operations)?;
         let mut retry = 0;
         loop {
-            let mut compound = vec![Operation::Sequence(SequenceArgs {
-                session_id: self.session_id,
-                sequence_id: self.sequence_id,
-                slot_id: 0,
-                highest_slot_id: 0,
-                cache_this: false,
-            })];
+            let mut compound = Vec::new();
+            if self.minor_version != 0 {
+                compound.push(Operation::Sequence(SequenceArgs {
+                    session_id: self.session_id,
+                    sequence_id: self.sequence_id,
+                    slot_id: 0,
+                    highest_slot_id: 0,
+                    cache_this: false,
+                }));
+            }
             compound.extend(operations.iter().cloned());
             let response = self
                 .raw_compound("nfs-rs-recovery", self.minor_version, compound)
                 .await?;
             if sequence_succeeded(&response) {
-                self.sequence_id = self.sequence_id.wrapping_add(1).max(1);
+                self.sequence_id = self.sequence_id.wrapping_add(1);
             }
-            if response_allows_delayed_retry(&operations, &response)
-                && let Some(delay) = self.retry_policy.delay_for_retry(retry)
+            if (if self.minor_version == 0 {
+                response_allows_delayed_retry_without_sequence(&operations, &response)
+            } else {
+                response_allows_delayed_retry(&operations, &response)
+            }) && let Some(delay) = self.retry_policy.delay_for_retry(retry)
             {
                 retry += 1;
                 ::tokio::time::sleep(delay).await;
@@ -1227,10 +1324,10 @@ impl Client {
             stateid: state.open_stateid,
         };
         let result = match self.unlock_opened(&state).await {
-            Ok(stateid) => match self.free_stateid(stateid).await {
-                Ok(()) => self.release_lock_owner(state.owner).await.map(|_| ()),
-                Err(err) => Err(err),
-            },
+            Ok(_) if self.minor_version == 0 => {
+                self.release_lock_owner(state.owner).await.map(|_| ())
+            }
+            Ok(stateid) => self.free_stateid(stateid).await,
             Err(err) => Err(err),
         };
         let close_result = self.close(opened).await;
@@ -1263,10 +1360,15 @@ impl Client {
         response_test_stateids(&response, stateids.len())
     }
 
-    /// Releases a lock owner when the server no longer tracks locks for it.
+    /// Releases an NFSv4.0 lock owner when the server no longer tracks locks for it.
+    ///
+    /// NFSv4.1 and later prohibit RELEASE_LOCKOWNER; use `free_stateid` instead.
     ///
     /// Returns `Ok(false)` when the server reports `NFS4ERR_LOCKS_HELD`.
     pub async fn release_lock_owner(&mut self, owner: impl Into<Vec<u8>>) -> Result<bool> {
+        if self.minor_version != 0 {
+            return Err(Error::nfsv4("RELEASE_LOCKOWNER", Status::NotSupported));
+        }
         let owner = owner.into();
         validate_lock_owner(&owner)?;
         let response = self
@@ -3746,6 +3848,84 @@ impl Client {
         }
     }
 
+    async fn start_managed_delegations(
+        &mut self,
+        setup: Option<super::delegation::Setup>,
+    ) -> Result<()> {
+        let Some(setup) = setup else {
+            return Ok(());
+        };
+        let config = super::delegation::ControlConfig {
+            address: self.rpc.peer_addr()?,
+            auth: self.builder.rpc_auth(),
+            callback_auth: self.builder.auth.clone(),
+            timeout: self
+                .builder
+                .timeout
+                .unwrap_or(Duration::from_secs(10))
+                .min(Duration::from_secs(10)),
+            client_id: self.client_id,
+            minor: self.minor_version,
+            main_session: self.session_id,
+            owner: ClientOwner {
+                verifier: self.builder.client_owner_verifier,
+                owner_id: self.builder.owner_id.clone(),
+            },
+            exchange_flags: self.builder.exchange_flags,
+        };
+        self.delegations = Some(
+            ::tokio::task::spawn_blocking(move || super::delegation::Runtime::start(setup, config))
+                .await
+                .map_err(|error| {
+                    Error::Protocol(format!("delegation setup task failed: {error}"))
+                })??,
+        );
+        Ok(())
+    }
+
+    async fn stop_managed_delegations(&mut self) -> Result<()> {
+        let Some(mut runtime) = self.delegations.take() else {
+            return Ok(());
+        };
+        ::tokio::task::spawn_blocking(move || runtime.stop())
+            .await
+            .map_err(|error| Error::Protocol(format!("delegation shutdown task failed: {error}")))?
+    }
+
+    /// Requests a server read delegation with callbacks managed by this client.
+    ///
+    /// Requires `.managed_delegations(true)`. Servers may decline the request,
+    /// in which case this returns `None`. File contents remain uncached.
+    pub async fn request_read_delegation(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<super::delegation::ManagedDelegation>> {
+        if self.delegations.is_none() {
+            return Err(Error::Protocol(
+                "managed delegations are not enabled".into(),
+            ));
+        }
+        let opened = self
+            .open(path, OPEN4_SHARE_ACCESS_READ, OpenHow::NoCreate)
+            .await?;
+        let token = self
+            .delegations
+            .as_ref()
+            .and_then(|manager| manager.get(&opened.handle));
+        self.close(opened).await?;
+        Ok(token)
+    }
+
+    /// Returns a managed grant and waits for the server to acknowledge it.
+    pub async fn return_managed_delegation(
+        &mut self,
+        delegation: super::delegation::ManagedDelegation,
+    ) -> Result<()> {
+        ::tokio::task::spawn_blocking(move || delegation.return_now())
+            .await
+            .map_err(|error| Error::Protocol(format!("delegation return task failed: {error}")))?
+    }
+
     /// Suggested heartbeat interval derived from the server's advertised lease.
     pub fn lease_renewal_interval(&self) -> Option<Duration> {
         self.root_fsinfo
@@ -3757,17 +3937,29 @@ impl Client {
 
     async fn stop_lease_renewal(&mut self) -> Result<()> {
         if let Some(lease) = self.lease_renewal.take() {
-            let session_id = lease.stop().await;
-            let response = self
+            let (session_id, gss_cleanup) = lease.stop().await;
+            if self.minor_version == 0 {
+                return gss_cleanup;
+            }
+            let session_cleanup = self
                 .raw_compound(
                     "destroy-lease-session",
                     self.minor_version,
                     vec![Operation::DestroySession(session_id)],
                 )
-                .await?;
-            if !matches!(response.status, Status::BadSession | Status::DeadSession) {
-                response.ensure_ok()?;
-            }
+                .await
+                .and_then(|response| {
+                    if matches!(response.status, Status::BadSession | Status::DeadSession) {
+                        Ok(())
+                    } else {
+                        response.ensure_ok()
+                    }
+                });
+            return super::lease::finish_cleanup(
+                gss_cleanup,
+                "destroy lease session",
+                session_cleanup,
+            );
         }
         Ok(())
     }
@@ -3781,7 +3973,50 @@ impl Client {
         })?;
         let mut builder = self.builder.clone();
         builder.automatic_lease_renewal = false;
+        builder.managed_delegations = false;
         builder.timeout = Some(builder.timeout.unwrap_or(interval).min(interval));
+        if self.minor_version == 0 {
+            let mut rpc = RpcClient::connect_with_timeout(
+                (builder.host.as_str(), builder.port),
+                builder.rpc_auth(),
+                builder.timeout,
+            )
+            .await?;
+            rpc.set_timeout(builder.timeout);
+            let client_id = self.client_id;
+            let health = std::sync::Arc::new(super::lease::LeaseHealth::default());
+            let worker_health = health.clone();
+            let (stop, mut stopped) = ::tokio::sync::oneshot::channel();
+            let task = ::tokio::spawn(async move {
+                loop {
+                    ::tokio::select! {
+                        biased;
+                        _ = &mut stopped => break,
+                        _ = ::tokio::time::sleep(interval) => {}
+                    }
+                    if !raw_compound_with_rpc(
+                        &mut rpc,
+                        "renew",
+                        0,
+                        vec![Operation::Renew(client_id)],
+                    )
+                    .await
+                    .is_ok_and(|response| response.status.is_ok())
+                    {
+                        worker_health.fail();
+                        break;
+                    }
+                }
+                rpc.destroy_gss_context().await
+            });
+            self.lease_renewal = Some(super::lease::TokioLease {
+                health,
+                task,
+                stop: Some(stop),
+                session_id: [0; 16],
+            });
+            return Ok(());
+        }
         let mut keeper = Self::connect_session(builder, false).await?;
         if keeper.client_id != self.client_id {
             let _ = keeper.shutdown().await;
@@ -3790,9 +4025,14 @@ impl Client {
         let session_id = keeper.session_id;
         let health = std::sync::Arc::new(super::lease::LeaseHealth::default());
         let worker_health = health.clone();
+        let (stop, mut stopped) = ::tokio::sync::oneshot::channel();
         let task = ::tokio::spawn(async move {
             loop {
-                ::tokio::time::sleep(interval).await;
+                ::tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    _ = ::tokio::time::sleep(interval) => {}
+                }
                 let healthy = keeper
                     .recovery_compound(Vec::new())
                     .await
@@ -3805,51 +4045,86 @@ impl Client {
                     break;
                 }
             }
+            keeper.rpc.destroy_gss_context().await
         });
         self.lease_renewal = Some(super::lease::TokioLease {
             health,
             task,
+            stop: Some(stop),
             session_id,
         });
         Ok(())
     }
 
     pub async fn renew(&mut self) -> Result<()> {
-        self.compound(Vec::new()).await.map(|_| ())
+        let operations = if self.minor_version == 0 {
+            vec![Operation::Renew(self.client_id)]
+        } else {
+            Vec::new()
+        };
+        self.compound(operations).await.map(|_| ())
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
-        self.stop_lease_renewal().await?;
-        let session_id = self.session_id;
-        let response = self
-            .raw_compound(
-                "destroy-session",
-                self.minor_version,
-                vec![Operation::DestroySession(session_id)],
-            )
-            .await?;
-        response.ensure_ok()
-    }
-
-    /// Destroys the session and then the NFSv4 client id.
-    pub async fn destroy_client_id(mut self) -> Result<()> {
-        self.stop_lease_renewal().await?;
-        let session_response = self
-            .raw_compound(
+        let outcome = self.stop_managed_delegations().await;
+        let outcome = super::lease::finish_cleanup(
+            outcome,
+            "stop lease renewal",
+            self.stop_lease_renewal().await,
+        );
+        let session_cleanup = if self.minor_version == 0 {
+            Ok(())
+        } else {
+            self.raw_compound(
                 "destroy-session",
                 self.minor_version,
                 vec![Operation::DestroySession(self.session_id)],
             )
-            .await?;
-        session_response.ensure_ok()?;
-        let client_response = self
-            .raw_compound(
-                "destroy-clientid",
-                self.minor_version,
-                vec![Operation::DestroyClientId(self.client_id)],
-            )
-            .await?;
-        client_response.ensure_ok()
+            .await
+            .and_then(|response| response.ensure_ok())
+        };
+        let outcome = super::lease::finish_cleanup(outcome, "destroy session", session_cleanup);
+        super::lease::finish_cleanup(
+            outcome,
+            "destroy RPCSEC_GSS context",
+            self.rpc.destroy_gss_context().await,
+        )
+    }
+
+    /// Destroys the session and then the NFSv4 client id.
+    pub async fn destroy_client_id(mut self) -> Result<()> {
+        require_minor_version("DESTROY_CLIENTID", self.minor_version, 1)?;
+        let outcome = self.stop_managed_delegations().await;
+        let outcome = super::lease::finish_cleanup(
+            outcome,
+            "stop lease renewal",
+            self.stop_lease_renewal().await,
+        );
+        let state_cleanup = async {
+            let session_response = self
+                .raw_compound(
+                    "destroy-session",
+                    self.minor_version,
+                    vec![Operation::DestroySession(self.session_id)],
+                )
+                .await?;
+            session_response.ensure_ok()?;
+            let client_response = self
+                .raw_compound(
+                    "destroy-clientid",
+                    self.minor_version,
+                    vec![Operation::DestroyClientId(self.client_id)],
+                )
+                .await?;
+            client_response.ensure_ok()
+        }
+        .await;
+        let outcome = super::lease::finish_cleanup(outcome, "destroy client ID", state_cleanup);
+        super::lease::finish_cleanup(
+            outcome,
+            "destroy RPCSEC_GSS context",
+            self.rpc.destroy_gss_context().await,
+        )
     }
 
     async fn compound(&mut self, operations: Vec<Operation>) -> Result<CompoundResponse> {
@@ -3862,6 +4137,13 @@ impl Client {
         validate_session_compound_operation_count(operations.len(), self.max_operations)?;
         let can_replay_after_session_recovery =
             operations_can_replay_after_session_recovery(&operations);
+        if self
+            .delegations
+            .as_ref()
+            .is_some_and(|manager| manager.failed())
+        {
+            self.recovery_pending = true;
+        }
         if self
             .lease_renewal
             .as_ref()
@@ -3882,13 +4164,15 @@ impl Client {
         let mut recovered_session = false;
         loop {
             let mut with_sequence = Vec::with_capacity(operations.len() + 1);
-            with_sequence.push(Operation::Sequence(SequenceArgs {
-                session_id: self.session_id,
-                sequence_id: self.sequence_id,
-                slot_id: 0,
-                highest_slot_id: 0,
-                cache_this: false,
-            }));
+            if self.minor_version != 0 {
+                with_sequence.push(Operation::Sequence(SequenceArgs {
+                    session_id: self.session_id,
+                    sequence_id: self.sequence_id,
+                    slot_id: 0,
+                    highest_slot_id: 0,
+                    cache_this: false,
+                }));
+            }
             with_sequence.extend(operations.iter().cloned());
 
             let response = match self
@@ -3910,7 +4194,7 @@ impl Client {
                 Err(err) => return Err(err),
             };
             if sequence_succeeded(&response) {
-                self.sequence_id = self.sequence_id.wrapping_add(1).max(1);
+                self.sequence_id = self.sequence_id.wrapping_add(1);
             }
             if crate::v4::client::response_revoked_lock_status(&response).is_some() {
                 self.check_revoked_locks().await?;
@@ -3918,7 +4202,14 @@ impl Client {
                     self.locks.ensure_valid()?;
                 }
             }
-            if response_requires_session_recovery(&response) && !recovered_session {
+            if (response_requires_session_recovery(&response)
+                || (self.minor_version == 0
+                    && matches!(
+                        response.status,
+                        Status::StaleClientId | Status::StaleStateId | Status::Expired
+                    )))
+                && !recovered_session
+            {
                 let err = session_recovery_error(&response);
                 self.recover_session().await?;
                 recovered_session = true;
@@ -3927,8 +4218,11 @@ impl Client {
                 }
                 continue;
             }
-            if response_allows_delayed_retry(&operations, &response)
-                && let Some(delay) = self.retry_policy.delay_for_retry(retry)
+            if (if self.minor_version == 0 {
+                response_allows_delayed_retry_without_sequence(&operations, &response)
+            } else {
+                response_allows_delayed_retry(&operations, &response)
+            }) && let Some(delay) = self.retry_policy.delay_for_retry(retry)
             {
                 retry += 1;
                 ::tokio::time::sleep(delay).await;
@@ -3967,6 +4261,11 @@ impl Client {
         validate_transfer_size("dir_size", builder.dir_size)?;
         validate_max_dir_entries(builder.max_dir_entries)?;
         validate_minor_version("max_minor_version", builder.max_minor_version)?;
+        if builder.managed_delegations && builder.callback.is_some() {
+            return Err(Error::Protocol(
+                "managed delegations cannot share a caller-supplied callback endpoint".into(),
+            ));
+        }
 
         let mut last_minor_error = None;
         for minor_version in negotiated_minor_versions(builder.max_minor_version) {
@@ -3987,14 +4286,14 @@ impl Client {
     }
 
     async fn connect_session_minor(
-        builder: ClientBuilder,
+        mut builder: ClientBuilder,
         minor_version: u32,
         complete_reclaim: bool,
     ) -> Result<Self> {
         let stored_builder = builder.clone();
         let mut rpc = RpcClient::connect_with_timeout(
             (builder.host.as_str(), builder.port),
-            Auth::sys(builder.auth.clone()),
+            builder.rpc_auth(),
             builder.timeout,
         )
         .await?;
@@ -4005,12 +4304,102 @@ impl Client {
             builder.dir_size,
         ]))?;
 
+        let callback_setup = if builder.managed_delegations {
+            let setup = super::delegation::Setup::prepare(
+                minor_version,
+                rpc.local_addr()?,
+                rpc.peer_addr()?,
+                builder
+                    .timeout
+                    .unwrap_or(Duration::from_secs(10))
+                    .min(Duration::from_secs(10)),
+            )?;
+            builder.callback = Some((setup.endpoint.clone(), setup.ident));
+            Some(setup)
+        } else {
+            None
+        };
+
+        if minor_version == 0 {
+            let (callback, callback_ident) = builder.callback.clone().unwrap_or((
+                CallbackClient {
+                    program: 0,
+                    location: NetAddr {
+                        netid: "tcp".into(),
+                        addr: "0.0.0.0.0.0".into(),
+                    },
+                },
+                0,
+            ));
+            let response = raw_compound_with_delayed_retry(
+                &mut rpc,
+                "setclientid",
+                0,
+                vec![Operation::SetClientId(SetClientIdArgs {
+                    client: ClientOwner {
+                        verifier: builder.client_owner_verifier,
+                        owner_id: builder.owner_id.clone(),
+                    },
+                    callback,
+                    callback_ident,
+                })],
+                builder.retry_policy,
+            )
+            .await?;
+            response.ensure_ok()?;
+            let identity = crate::v4::client::response_set_client_id(&response)?;
+            raw_compound_with_delayed_retry(
+                &mut rpc,
+                "setclientid-confirm",
+                0,
+                vec![Operation::SetClientIdConfirm(SetClientIdConfirmArgs {
+                    client_id: identity.client_id,
+                    verifier: identity.verifier,
+                })],
+                builder.retry_policy,
+            )
+            .await?
+            .ensure_ok()?;
+            let mut client = Self {
+                rpc,
+                locks: LockRegistry::default(),
+                delegations: None,
+                recovery_pending: false,
+                lease_renewal: None,
+                builder: stored_builder,
+                client_id: identity.client_id,
+                session_id: [0; 16],
+                sequence_id: 0,
+                open_seqid: 1,
+                v40_owners: crate::v4::client::V40Owners::default(),
+                open_owner: builder.open_owner.clone(),
+                minor_version,
+                max_operations: u32::MAX as usize,
+                max_request_size: u32::MAX,
+                max_response_size: u32::MAX,
+                root_fsinfo: None,
+                read_size: builder.read_size,
+                write_size: builder.write_size,
+                dir_size: builder.dir_size,
+                max_dir_entries: builder.max_dir_entries,
+                retry_policy: builder.retry_policy,
+            };
+            if let Err(error) = client.start_managed_delegations(callback_setup).await {
+                return Err(cleanup_error(
+                    error,
+                    "cleanup after callback setup",
+                    client.shutdown().await,
+                ));
+            }
+            return Ok(client);
+        }
+
         let exchange = ExchangeIdArgs {
             client_owner: ClientOwner {
                 verifier: builder.client_owner_verifier,
                 owner_id: builder.owner_id.clone(),
             },
-            flags: EXCHGID4_FLAG_USE_NON_PNFS,
+            flags: builder.exchange_flags,
         };
         let exchange_res = raw_compound_with_delayed_retry(
             &mut rpc,
@@ -4022,6 +4411,13 @@ impl Client {
         .await?;
         exchange_res.ensure_ok()?;
         let exchange = response_exchange_id(&exchange_res)?;
+        if builder.exchange_flags == EXCHGID4_FLAG_USE_PNFS_DS
+            && exchange.flags & EXCHGID4_FLAG_USE_PNFS_DS == 0
+        {
+            return Err(Error::Protocol(
+                "pNFS endpoint did not advertise the data-server role".into(),
+            ));
+        }
 
         let create_session = CreateSessionArgs {
             client_id: exchange.client_id,
@@ -4029,8 +4425,15 @@ impl Client {
             flags: 0,
             fore_channel_attrs: ChannelAttrs::fore_channel_default(),
             back_channel_attrs: ChannelAttrs::back_channel_disabled(),
-            callback_program: 0,
-            callback_sec_parms: Vec::new(),
+            callback_program: builder
+                .callback
+                .as_ref()
+                .map_or(0, |(callback, _)| callback.program),
+            callback_sec_parms: if builder.callback.is_some() {
+                vec![CallbackSecParms::AuthSys(builder.auth.clone())]
+            } else {
+                Vec::new()
+            },
         };
         let session_res = raw_compound_with_delayed_retry(
             &mut rpc,
@@ -4099,9 +4502,10 @@ impl Client {
             }
         }
 
-        let client = Self {
+        let mut client = Self {
             rpc,
             locks: LockRegistry::default(),
+            delegations: None,
             recovery_pending: false,
             lease_renewal: None,
             builder: stored_builder,
@@ -4109,6 +4513,7 @@ impl Client {
             session_id: session.session_id,
             sequence_id,
             open_seqid: 1,
+            v40_owners: crate::v4::client::V40Owners::default(),
             open_owner: builder.open_owner.clone(),
             minor_version,
             max_operations,
@@ -4122,6 +4527,13 @@ impl Client {
             retry_policy: builder.retry_policy,
         };
 
+        if let Err(error) = client.start_managed_delegations(callback_setup).await {
+            return Err(cleanup_error(
+                error,
+                "cleanup after callback setup",
+                client.shutdown().await,
+            ));
+        }
         Ok(client)
     }
 
@@ -4164,7 +4576,16 @@ impl Client {
         minor_version: u32,
         operations: Vec<Operation>,
     ) -> Result<CompoundResponse> {
-        raw_compound_with_rpc(&mut self.rpc, tag, minor_version, operations).await
+        let mut operations = operations;
+        if minor_version == 0 {
+            self.v40_owners.prepare(&mut operations)?;
+        }
+        let response =
+            raw_compound_with_rpc(&mut self.rpc, tag, minor_version, operations.clone()).await?;
+        if minor_version == 0 {
+            self.v40_owners.record(&operations, &response);
+        }
+        Ok(response)
     }
 }
 
@@ -4225,6 +4646,10 @@ impl Client {
         openhow: OpenHow,
         cleanup: OpenFailureCleanup,
     ) -> Result<OpenedFile> {
+        if self.minor_version == 0 && self.v40_owners.is_uncertain(&self.open_owner) {
+            self.open_owner = default_open_owner(&self.builder.host);
+            self.builder.open_owner = self.open_owner.clone();
+        }
         let owner = self.open_owner.clone();
         self.open_with_owner_failure_cleanup(path, share_access, openhow, cleanup, owner)
             .await
@@ -4250,7 +4675,12 @@ impl Client {
             }
             ops.push(Operation::Open(OpenArgs {
                 seqid,
-                share_access: share_access | OPEN4_SHARE_ACCESS_WANT_NO_DELEG,
+                share_access: share_access
+                    | if self.delegations.is_some() && share_access == OPEN4_SHARE_ACCESS_READ {
+                        OPEN4_SHARE_ACCESS_WANT_READ_DELEG
+                    } else {
+                        OPEN4_SHARE_ACCESS_WANT_NO_DELEG
+                    },
                 share_deny: OPEN4_SHARE_DENY_NONE,
                 owner: OpenOwner {
                     client_id: self.client_id,
@@ -4301,10 +4731,25 @@ impl Client {
                         .await);
                 }
             };
-            let opened = OpenedFile {
-                handle,
-                stateid: open.stateid,
+            let stateid = if self.minor_version == 0
+                && open.result_flags & OPEN4_RESULT_CONFIRM != 0
+            {
+                match self.confirm_open(&handle, open.stateid).await {
+                    Ok(stateid) => stateid,
+                    Err(error) => {
+                        let close = self
+                            .close(OpenedFile {
+                                handle,
+                                stateid: open.stateid,
+                            })
+                            .await;
+                        return Err(self.cleanup_failed_open(path, error, close, cleanup).await);
+                    }
+                }
+            } else {
+                open.stateid
             };
+            let opened = OpenedFile { handle, stateid };
 
             let delegation = match validate_open_result(&open, self.minor_version) {
                 Ok(delegation) => delegation,
@@ -4315,9 +4760,13 @@ impl Client {
                         .await);
                 }
             };
-            // The high-level client does not run a callback service, so avoid
-            // keeping delegations that the server granted despite WANT_NO_DELEG.
+            // Retain read grants only when a callback/return worker is running.
+            let retained = self
+                .delegations
+                .as_ref()
+                .is_some_and(|manager| manager.retain(&opened.handle, &open.delegation));
             if let Some(delegation_stateid) = delegation
+                && !retained
                 && let Err(error) = self
                     .return_open_delegation(&opened.handle, delegation_stateid)
                     .await
@@ -4341,6 +4790,10 @@ impl Client {
         create_dir: bool,
     ) -> Result<OpenedFile> {
         validate_named_attr_name(name)?;
+        if self.minor_version == 0 && self.v40_owners.is_uncertain(&self.open_owner) {
+            self.open_owner = default_open_owner(&self.builder.host);
+            self.builder.open_owner = self.open_owner.clone();
+        }
         let owner = self.open_owner.clone();
         let mut retry = 0;
         let mut recovered_session = false;
@@ -4354,7 +4807,14 @@ impl Client {
                         Operation::OpenAttr { create_dir },
                         Operation::Open(OpenArgs {
                             seqid,
-                            share_access: share_access | OPEN4_SHARE_ACCESS_WANT_NO_DELEG,
+                            share_access: share_access
+                                | if self.delegations.is_some()
+                                    && share_access == OPEN4_SHARE_ACCESS_READ
+                                {
+                                    OPEN4_SHARE_ACCESS_WANT_READ_DELEG
+                                } else {
+                                    OPEN4_SHARE_ACCESS_WANT_NO_DELEG
+                                },
                             share_deny: OPEN4_SHARE_DENY_NONE,
                             owner: OpenOwner {
                                 client_id: self.client_id,
@@ -4408,10 +4868,24 @@ impl Client {
                     return Err(open_cleanup_error(error, close_result));
                 }
             };
-            let opened = OpenedFile {
-                handle,
-                stateid: open.stateid,
-            };
+            let stateid =
+                if self.minor_version == 0 && open.result_flags & OPEN4_RESULT_CONFIRM != 0 {
+                    match self.confirm_open(&handle, open.stateid).await {
+                        Ok(stateid) => stateid,
+                        Err(error) => {
+                            let close = self
+                                .close(OpenedFile {
+                                    handle,
+                                    stateid: open.stateid,
+                                })
+                                .await;
+                            return Err(open_cleanup_error(error, close));
+                        }
+                    }
+                } else {
+                    open.stateid
+                };
+            let opened = OpenedFile { handle, stateid };
 
             let delegation = match validate_open_result(&open, self.minor_version) {
                 Ok(delegation) => delegation,
@@ -4420,7 +4894,12 @@ impl Client {
                     return Err(open_cleanup_error(error, close_result));
                 }
             };
+            let retained = self
+                .delegations
+                .as_ref()
+                .is_some_and(|manager| manager.retain(&opened.handle, &open.delegation));
             if let Some(delegation_stateid) = delegation
+                && !retained
                 && let Err(error) = self
                     .return_open_delegation(&opened.handle, delegation_stateid)
                     .await
@@ -5046,6 +5525,27 @@ impl Client {
         self.ensure_status(response, "CLONE")
     }
 
+    async fn confirm_open(&mut self, handle: &FileHandle, stateid: StateId) -> Result<StateId> {
+        let mut retry = 0;
+        loop {
+            let response = self
+                .recovery_compound(vec![
+                    Operation::PutFh(handle.clone()),
+                    Operation::OpenConfirm { stateid, seqid: 0 },
+                ])
+                .await?;
+            if response_operation_has_delayed_status(&response, OpCode::OpenConfirm)
+                && let Some(delay) = self.retry_policy.delay_for_retry(retry)
+            {
+                retry += 1;
+                ::tokio::time::sleep(delay).await;
+                continue;
+            }
+            response.ensure_ok()?;
+            return crate::v4::client::response_open_confirm(&response);
+        }
+    }
+
     async fn close(&mut self, opened: OpenedFile) -> Result<()> {
         self.close_with_current_filehandle(vec![Operation::PutFh(opened.handle)], opened.stateid)
             .await
@@ -5061,6 +5561,15 @@ impl Client {
         operations: Vec<Operation>,
         stateid: StateId,
     ) -> Result<()> {
+        let stateid = if self.minor_version == 0 && self.v40_owners.needs_confirmation(stateid) {
+            let mut confirm = operations.clone();
+            confirm.push(Operation::OpenConfirm { stateid, seqid: 0 });
+            let response = self.recovery_compound(confirm).await?;
+            response.ensure_ok()?;
+            crate::v4::client::response_open_confirm(&response)?
+        } else {
+            stateid
+        };
         let mut retry = 0;
         let mut recovered_session = false;
         loop {
@@ -5209,7 +5718,7 @@ async fn reclaim_complete_with_delayed_retry(
         let response =
             raw_compound_with_rpc(rpc, "reclaim-complete", minor_version, compound).await?;
         if sequence_succeeded(&response) {
-            *sequence_id = (*sequence_id).wrapping_add(1).max(1);
+            *sequence_id = (*sequence_id).wrapping_add(1);
         }
         if response_allows_delayed_retry(&operations, &response)
             && let Some(delay) = retry_policy.delay_for_retry(retry)
@@ -5271,6 +5780,31 @@ mod recovery_regressions {
             .owner_id(b"client".to_vec())
             .client_owner_verifier([0; 8])
             .timeout(Some(Duration::from_secs(2)))
+    }
+
+    #[::tokio::test]
+    async fn session_sequence_wraps_from_max_to_zero_on_wire() {
+        use crate::v4::recovery_tests::{Server, Step, handshake, sequence};
+        let mut steps = handshake(1, true);
+        for sequence_id in [u32::MAX, 0, u32::MAX, 0] {
+            steps.push(Step::ok(sequence(1, sequence_id, Vec::new())));
+        }
+        let server = Server::start(vec![steps]);
+        let mut client = Client::connect_session(builder(server.addr), true)
+            .await
+            .unwrap();
+        client.sequence_id = u32::MAX;
+        client.renew().await.unwrap();
+        assert_eq!(client.sequence_id, 0);
+        client.recovery_compound(Vec::new()).await.unwrap();
+        assert_eq!(client.sequence_id, 1);
+        client.sequence_id = u32::MAX;
+        client.recovery_compound(Vec::new()).await.unwrap();
+        assert_eq!(client.sequence_id, 0);
+        client.renew().await.unwrap();
+        assert_eq!(client.sequence_id, 1);
+        drop(client);
+        server.finish();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5415,3 +5949,286 @@ mod recovery_regressions {
         }
     }
 }
+
+#[cfg(test)]
+mod minor_zero_tests {
+    use super::*;
+    use crate::v4::v40_tests::*;
+
+    fn builder(addr: std::net::SocketAddr) -> ClientBuilder {
+        ClientBuilder::new("127.0.0.1")
+            .port(addr.port())
+            .owner_id(b"v40-client".to_vec())
+            .open_owner(b"main".to_vec())
+            .client_owner_verifier([7; 8])
+            .max_minor_version(0)
+    }
+
+    #[::tokio::test]
+    async fn confirms_open_and_sequences_independent_owners() {
+        let mut steps = connect(1);
+        steps.push(Step::open(open(1, b"main", "file"), true, state(1)));
+        steps.push(Step::ok(vec![
+            Operation::PutFh(fh()),
+            Operation::OpenConfirm {
+                stateid: state(1),
+                seqid: 2,
+            },
+        ]));
+        steps.push(Step::open(open(1, b"other", "second"), false, state(2)));
+        steps.push(close(2, state(2)));
+        let confirmed = StateId {
+            seqid: 2,
+            ..state(1)
+        };
+        steps.push(Step::ok(vec![
+            Operation::PutFh(fh()),
+            Operation::Read {
+                stateid: confirmed,
+                offset: 0,
+                count: 4,
+            },
+        ]));
+        steps.push(close(3, confirmed));
+        steps.push(Step::ok(vec![Operation::Renew(1)]));
+        let peer = Peer::start(vec![steps]);
+        let mut client = Client::connect_session(builder(peer.addr), true)
+            .await
+            .unwrap();
+        assert_eq!(client.minor_version(), 0);
+        assert_eq!(client.session_id(), None);
+        let first = client
+            .open("/file", OPEN4_SHARE_ACCESS_READ, OpenHow::NoCreate)
+            .await
+            .unwrap();
+        let second = client
+            .open_with_owner(
+                "/second",
+                OPEN4_SHARE_ACCESS_READ,
+                OpenHow::NoCreate,
+                b"other".to_vec(),
+            )
+            .await
+            .unwrap();
+        client.close(second).await.unwrap();
+        assert_eq!(
+            client.read_opened_at(&first, 0, 4).await.unwrap().1,
+            b"data"
+        );
+        client.close(first).await.unwrap();
+        client.renew().await.unwrap();
+        client.shutdown().await.unwrap();
+        peer.finish();
+    }
+
+    #[::tokio::test]
+    async fn negotiates_down_to_minor_zero() {
+        let peer = Peer::start(vec![mismatch(2), mismatch(1), connect(1)]);
+        let client = Client::connect_session(builder(peer.addr).max_minor_version(2), true)
+            .await
+            .unwrap();
+        assert_eq!(client.minor_version(), 0);
+        client.shutdown().await.unwrap();
+        peer.finish();
+    }
+
+    #[::tokio::test]
+    async fn confirm_delay_consumes_owner_sequence() {
+        let mut steps = connect(1);
+        steps.push(Step::open(open(1, b"main", "file"), true, state(1)));
+        steps.push(Step {
+            status: Status::Delay,
+            ..Step::ok(vec![
+                Operation::PutFh(fh()),
+                Operation::OpenConfirm {
+                    stateid: state(1),
+                    seqid: 2,
+                },
+            ])
+        });
+        steps.push(Step::ok(vec![
+            Operation::PutFh(fh()),
+            Operation::OpenConfirm {
+                stateid: state(1),
+                seqid: 3,
+            },
+        ]));
+        steps.push(close(
+            4,
+            StateId {
+                seqid: 2,
+                ..state(1)
+            },
+        ));
+        let peer = Peer::start(vec![steps]);
+        let mut client = Client::connect_session(builder(peer.addr), true)
+            .await
+            .unwrap();
+        let opened = client
+            .open("/file", OPEN4_SHARE_ACCESS_READ, OpenHow::NoCreate)
+            .await
+            .unwrap();
+        client.close(opened).await.unwrap();
+        client.shutdown().await.unwrap();
+        peer.finish();
+    }
+    #[::tokio::test]
+    async fn reclaims_v40_lock_without_session_only_operations() {
+        let mut initial = connect(1);
+        initial.push(Step::open(open(1, b"main", "file"), false, state(1)));
+        initial.push(Step::ok(vec![
+            Operation::PutFh(fh()),
+            Operation::Lock(LockArgs {
+                lock_type: LockType::Read,
+                reclaim: false,
+                offset: 10,
+                length: 20,
+                locker: Locker::New {
+                    open_seqid: 2,
+                    open_stateid: state(1),
+                    lock_seqid: 1,
+                    lock_owner: LockOwner {
+                        client_id: 1,
+                        owner: b"lock".to_vec(),
+                    },
+                },
+            }),
+        ]));
+        let mut recovered = connect(2);
+        recovered.push(Step::open(
+            vec![
+                Operation::PutFh(fh()),
+                Operation::Open(OpenArgs {
+                    seqid: 1,
+                    share_access: OPEN4_SHARE_ACCESS_READ,
+                    share_deny: OPEN4_SHARE_DENY_NONE,
+                    owner: OpenOwner {
+                        client_id: 2,
+                        owner: b"main".to_vec(),
+                    },
+                    openhow: OpenHow::NoCreate,
+                    claim: OpenClaim::Previous(OpenDelegationType::None),
+                }),
+            ],
+            false,
+            state(3),
+        ));
+        recovered.push(Step::ok(vec![
+            Operation::PutFh(fh()),
+            Operation::Lock(LockArgs {
+                lock_type: LockType::Read,
+                reclaim: true,
+                offset: 10,
+                length: 20,
+                locker: Locker::New {
+                    open_seqid: 2,
+                    open_stateid: state(3),
+                    lock_seqid: 1,
+                    lock_owner: LockOwner {
+                        client_id: 2,
+                        owner: b"lock".to_vec(),
+                    },
+                },
+            }),
+        ]));
+        recovered.push(Step::ok(vec![
+            Operation::PutFh(fh()),
+            Operation::LockUnlock(LockUnlockArgs {
+                lock_type: LockType::Read,
+                seqid: 2,
+                lock_stateid: state(8),
+                offset: 10,
+                length: 20,
+            }),
+        ]));
+        recovered.push(Step::ok(vec![Operation::ReleaseLockOwner(LockOwner {
+            client_id: 2,
+            owner: b"lock".to_vec(),
+        })]));
+        recovered.push(close(3, state(3)));
+        let peer = Peer::start(vec![initial, recovered]);
+        let mut client = Client::connect_session(builder(peer.addr), true)
+            .await
+            .unwrap();
+        let opened = client
+            .open("/file", OPEN4_SHARE_ACCESS_READ, OpenHow::NoCreate)
+            .await
+            .unwrap();
+        let (lock_stateid, lock_seqid) = client
+            .lock_opened(&opened, LockType::Read, 10, 20, b"lock".to_vec())
+            .await
+            .unwrap();
+        let lock = client.locks.register(LockState {
+            client_id: 1,
+            handle: opened.handle,
+            open_stateid: opened.stateid,
+            lock_stateid,
+            lock_seqid,
+            lock_type: LockType::Read,
+            offset: 10,
+            length: 20,
+            owner: b"lock".to_vec(),
+            open_owner: b"main".to_vec(),
+            lost: None,
+        });
+        client.reconnect().await.unwrap();
+        assert!(!lock.is_lost());
+        client.unlock(lock).await.unwrap();
+        client.shutdown().await.unwrap();
+        peer.finish();
+    }
+
+    #[::tokio::test]
+    async fn confirms_unconfirmed_open_before_cleanup_after_getfh_failure() {
+        let mut steps = connect(1);
+        steps.push(Step {
+            status: Status::Io,
+            ..Step::open(open(1, b"main", "file"), true, state(1))
+        });
+        steps.push(Step::ok(vec![
+            Operation::PutRootFh,
+            Operation::Lookup("file".into()),
+            Operation::OpenConfirm {
+                stateid: state(1),
+                seqid: 2,
+            },
+        ]));
+        steps.push(Step::ok(vec![
+            Operation::PutRootFh,
+            Operation::Lookup("file".into()),
+            Operation::Close {
+                stateid: StateId {
+                    seqid: 2,
+                    ..state(1)
+                },
+                seqid: 3,
+            },
+        ]));
+        let peer = Peer::start(vec![steps]);
+        let mut client = Client::connect_session(builder(peer.addr), true)
+            .await
+            .unwrap();
+        let error = client
+            .open("/file", OPEN4_SHARE_ACCESS_READ, OpenHow::NoCreate)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::NfsV4 {
+                    status: Status::Io,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        client.shutdown().await.unwrap();
+        peer.finish();
+    }
+}
+
+#[path = "pnfs/tokio.rs"]
+mod pnfs_io;
+
+#[path = "append_tokio.rs"]
+mod locked_append;

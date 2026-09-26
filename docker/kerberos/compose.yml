@@ -1,0 +1,25 @@
+name: nfs-rs-kerberos
+
+services:
+  kerberos:
+    build:
+      context: ../..
+      dockerfile: docker/kerberos/Dockerfile
+    container_name: nfs-rs-kerberos
+    hostname: nfs-kerberos.test
+    cap_add:
+      - DAC_READ_SEARCH
+    ports:
+      - "127.0.0.1:22049:2049/tcp"
+      - "127.0.0.1:22049:2049/udp"
+    volumes:
+      - ../../target:/build:ro
+      - kerberos-export:/export
+    healthcheck:
+      test: ["CMD-SHELL", "klist -s && rpcinfo -n 2049 -t 127.0.0.1 100003 4 >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+volumes:
+  kerberos-export:

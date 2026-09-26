@@ -4,9 +4,10 @@ use std::net::ToSocketAddrs;
 use std::thread;
 use std::time::Duration;
 
+use super::blocking_rpc::RpcClient;
 use crate::error::{Error, Result};
 use crate::retry::RetryPolicy;
-use crate::rpc::{Auth, AuthSys, RpcClient};
+use crate::rpc::{Auth, AuthSys};
 use crate::xdr::{Decode, Decoder, Encode, Encoder};
 
 pub const NFS_PROGRAM: u32 = 100003;
@@ -787,6 +788,24 @@ impl Nfs3Client {
             rpc: RpcClient::connect_with_timeout(addr, Auth::sys(auth), timeout)?,
             retry_policy: RetryPolicy::default(),
         })
+    }
+
+    /// Connects using the selected RPC transport and authentication flavor.
+    pub fn connect_transport<A: ToSocketAddrs>(
+        addr: A,
+        auth: Auth,
+        timeout: Option<Duration>,
+        transport: super::Transport,
+    ) -> Result<Self> {
+        Ok(Self {
+            rpc: RpcClient::connect_transport(addr, auth, timeout, transport)?,
+            retry_policy: RetryPolicy::default(),
+        })
+    }
+
+    /// Releases an established RPCSEC_GSS context before disconnecting.
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.rpc.destroy_gss_context()
     }
 
     pub fn set_timeout(&self, timeout: Option<Duration>) -> Result<()> {

@@ -10,6 +10,20 @@ permissions:
   contents: read
 
 jobs:
+  build-features:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and musl target
+        run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-unknown-linux-musl && rustup default 1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Check feature combinations
+        run: |
+          cargo check --no-default-features --all-targets
+          cargo check --no-default-features --features tokio --all-targets
+          cargo check --target x86_64-unknown-linux-musl --all-targets
+          cargo check --target x86_64-unknown-linux-musl --all-features --all-targets
+
   nfs-live:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -19,7 +33,7 @@ jobs:
         run: rustup toolchain install 1.98.1 --profile minimal && rustup default 1.98.1
       - uses: Swatinem/rust-cache@v2
       - name: Run unit and recovery tests
-        run: cargo test --lib --all-features
+        run: cargo test --all-features
       - name: Start local NFS server
         run: docker compose -f docker/nfs/compose.yml up -d --build --wait nfs
       - name: Run live NFSv3 and NFSv4 tests
@@ -27,7 +41,40 @@ jobs:
           NFS_RS_V3_TARGET: 127.0.0.1:/srv/nfs-rs/export
           NFS_RS_V4_HOST: 127.0.0.1
           NFS_RS_TEST_PREFIX: /
-        run: cargo test --test live --all-features -- --nocapture
+        run: cargo test --test live --test v40_live --test v3_transport_live --test locked_append_live --all-features -- --nocapture
+      - name: Verify idle delegation recalls
+        env:
+          NFS_RS_REQUIRE_DELEGATION: "1"
+        run: |
+          export NFS_RS_V4_HOST="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' nfs-rs-live)"
+          cargo test --test delegation_live --all-features -- --nocapture
       - name: Stop local NFS server
         if: always()
         run: docker compose -f docker/nfs/compose.yml down -v
+
+  kerberos-live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install 1.98.1 --profile minimal && rustup default 1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Kerberos interoperability tests
+        run: cargo test --all-features --test gss_live --no-run --message-format=json > /tmp/nfs-gss-artifacts.jsonl
+      - name: Start MIT Kerberos and NFS-Ganesha
+        run: docker compose -f docker/kerberos/compose.yml up -d --build --wait
+      - name: Verify krb5, krb5i and krb5p
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import subprocess
+          artifacts = [json.loads(line) for line in pathlib.Path('/tmp/nfs-gss-artifacts.jsonl').read_text().splitlines() if line.startswith('{')]
+          binary = next(pathlib.Path(item['executable']) for item in artifacts if item.get('executable') and item.get('target', {}).get('name') == 'gss_live')
+          binary = pathlib.Path('/build') / binary.relative_to(pathlib.Path.cwd() / 'target')
+          subprocess.run(['docker', 'exec', '-e', 'NFS_GSS_LIVE=1', 'nfs-rs-kerberos', str(binary), '--nocapture', '--test-threads=1'], check=True)
+          PY
+      - name: Stop Kerberos test server
+        if: always()
+        run: docker compose -f docker/kerberos/compose.yml down -v

@@ -99,6 +99,8 @@ pub enum Error {
         /// MOUNT protocol status.
         status: crate::v3::MountStatus,
     },
+    /// NLMv4 locking operation returned an error status.
+    Nlm { status: crate::v3::NlmStatus },
     /// NFSv3 operation returned an error status.
     Nfs {
         /// NFSv3 procedure name.
@@ -212,6 +214,9 @@ impl Error {
                 ..
             } => true,
             Self::NfsV4 { status, .. } => status.is_retryable(),
+            Self::Nlm {
+                status: crate::v3::NlmStatus::DeniedGracePeriod,
+            } => true,
             _ => false,
         }
     }
@@ -260,6 +265,9 @@ impl Error {
                 status: crate::v4::Status::ReadOnlyFs,
                 ..
             } => true,
+            Self::Nlm {
+                status: crate::v3::NlmStatus::ReadOnlyFs,
+            } => true,
             _ => false,
         }
     }
@@ -278,6 +286,9 @@ impl Error {
                     | crate::v4::Status::BadHandle
                     | crate::v4::Status::FhExpired,
                 ..
+            } => true,
+            Self::Nlm {
+                status: crate::v3::NlmStatus::StaleFileHandle,
             } => true,
             _ => false,
         }
@@ -357,6 +368,7 @@ impl fmt::Display for Error {
                 write!(f, "RPC connection interrupted; reconnect before reuse")
             }
             Self::OutcomeUnknown(error) => write!(f, "RPC outcome unknown: {error}"),
+            Self::Nlm { status } => write!(f, "NLMv4 lock operation failed: {status:?}"),
             Self::LockLost { status } => write!(f, "NFSv4 lock lost: {status:?}"),
             Self::Cleanup {
                 context,

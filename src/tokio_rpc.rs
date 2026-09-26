@@ -8,6 +8,7 @@ use crate::rpc::{
     Auth, DEFAULT_MAX_RECORD_SIZE, FRAGMENT_LEN_MASK, LAST_FRAGMENT, decode_reply, default_stamp,
     encode_call, validate_max_record_size,
 };
+use crate::rpcsec_gss::{GssNegotiation, GssSession};
 use crate::xdr::Encode;
 
 #[derive(Debug)]
@@ -18,9 +19,17 @@ pub(crate) struct RpcClient {
     max_record_size: usize,
     timeout: Option<Duration>,
     interrupted: bool,
+    gss: Option<GssSession>,
 }
 
 impl RpcClient {
+    pub(crate) fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        Ok(self.stream.local_addr()?)
+    }
+    pub(crate) fn peer_addr(&self) -> Result<std::net::SocketAddr> {
+        Ok(self.stream.peer_addr()?)
+    }
+
     pub(crate) async fn connect_with_timeout<A: ToSocketAddrs>(
         addr: A,
         auth: Auth,
@@ -35,6 +44,7 @@ impl RpcClient {
             max_record_size: DEFAULT_MAX_RECORD_SIZE,
             timeout,
             interrupted: false,
+            gss: None,
         })
     }
 
@@ -58,8 +68,12 @@ impl RpcClient {
         if self.interrupted {
             return Err(Error::RpcConnectionInvalid);
         }
+        self.ensure_gss_context(program, version).await?;
         let xid = self.next_xid();
-        let request = encode_call(xid, program, version, procedure, &self.auth, args)?;
+        let request = match &mut self.gss {
+            Some(gss) => gss.encode(xid, procedure, args)?,
+            None => encode_call(xid, program, version, procedure, &self.auth, args)?,
+        };
         // This stays set if the future is cancelled during either await.
         self.interrupted = true;
         self.write_record(&request)
@@ -69,7 +83,11 @@ impl RpcClient {
             .read_record()
             .await
             .map_err(|err| Error::OutcomeUnknown(Box::new(err)))?;
-        match decode_reply(xid, &reply) {
+        let decoded = match &mut self.gss {
+            Some(gss) => gss.decode(xid, &reply),
+            None => decode_reply(xid, &reply),
+        };
+        match decoded {
             Ok(payload) => {
                 self.interrupted = false;
                 Ok(payload)
@@ -84,6 +102,64 @@ impl RpcClient {
             }
             Err(err) => Err(Error::OutcomeUnknown(Box::new(err))),
         }
+    }
+
+    async fn ensure_gss_context(&mut self, program: u32, version: u32) -> Result<()> {
+        let Auth::Gss(config) = &self.auth else {
+            return Ok(());
+        };
+        if self
+            .gss
+            .as_ref()
+            .is_some_and(|gss| gss.matches(program, version))
+        {
+            return Ok(());
+        }
+        let config = config.clone();
+        // A system provider may contact its KDC. Do not block the Tokio reactor.
+        // Mark the stream unusable before the first await so cancellation cannot
+        // leave a half-negotiated context attached to a reusable connection.
+        self.interrupted = true;
+        let mut negotiation =
+            ::tokio::task::spawn_blocking(move || GssNegotiation::new(&config, program, version))
+                .await
+                .map_err(|err| Error::Protocol(format!("GSS provider task failed: {err}")))??;
+        loop {
+            let xid = self.next_xid();
+            let request = negotiation.request(xid)?;
+            self.write_record(&request).await?;
+            let reply = self.read_record().await?;
+            let (next, complete) = ::tokio::task::spawn_blocking(move || {
+                let complete = negotiation.accept(xid, &reply)?;
+                Ok::<_, Error>((negotiation, complete))
+            })
+            .await
+            .map_err(|err| Error::Protocol(format!("GSS provider task failed: {err}")))??;
+            negotiation = next;
+            if complete {
+                break;
+            }
+        }
+        self.gss = Some(negotiation.finish());
+        self.interrupted = false;
+        Ok(())
+    }
+
+    pub(crate) async fn destroy_gss_context(&mut self) -> Result<()> {
+        let Some(mut gss) = self.gss.take() else {
+            return Ok(());
+        };
+        if self.interrupted {
+            return Err(Error::RpcConnectionInvalid);
+        }
+        let xid = self.next_xid();
+        let request = gss.destroy(xid)?;
+        self.interrupted = true;
+        self.write_record(&request).await?;
+        let reply = self.read_record().await?;
+        gss.decode_destroy(xid, &reply)?;
+        self.interrupted = false;
+        Ok(())
     }
 
     fn next_xid(&mut self) -> u32 {

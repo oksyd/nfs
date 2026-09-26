@@ -3,8 +3,9 @@
 use std::net::ToSocketAddrs;
 use std::time::Duration;
 
+use super::blocking_rpc::RpcClient;
 use crate::error::{Error, Result};
-use crate::rpc::{Auth, RpcClient};
+use crate::rpc::Auth;
 use crate::xdr::{Decode, Decoder, Encode, Encoder};
 
 pub const PMAP_PROGRAM: u32 = 100000;
@@ -95,6 +96,29 @@ pub fn get_tcp_port_with_timeout(
 ) -> Result<u16> {
     let mut client = PortmapperClient::connect_with_timeout((host, PMAP_PORT), timeout)?;
     let port = client.get_port(Mapping::tcp(program, version))?;
+    if port == 0 {
+        return Err(Error::PortUnavailable { program, version });
+    }
+    Ok(port)
+}
+
+/// Resolves a service port using the selected transport for both portmapper
+/// and the requested service.
+pub fn get_port_with_transport(
+    host: &str,
+    program: u32,
+    version: u32,
+    timeout: Option<Duration>,
+    transport: super::Transport,
+) -> Result<u16> {
+    let rpc = RpcClient::connect_transport((host, PMAP_PORT), Auth::none(), timeout, transport)?;
+    let mut client = PortmapperClient { rpc };
+    let port = client.get_port(Mapping {
+        program,
+        version,
+        protocol: transport.protocol(),
+        port: 0,
+    })?;
     if port == 0 {
         return Err(Error::PortUnavailable { program, version });
     }

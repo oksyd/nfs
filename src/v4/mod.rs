@@ -18,9 +18,11 @@ use crate::error::{Error, Result};
 
 #[cfg(feature = "blocking")]
 pub mod blocking;
+pub mod callback;
 mod client;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
-mod lease;
+pub(crate) mod lease;
+pub mod pnfs;
 mod proto;
 #[cfg(all(test, any(feature = "blocking", feature = "tokio")))]
 mod recovery_tests;
@@ -139,12 +141,10 @@ pub(crate) fn validate_max_dir_entries(max_dir_entries: usize) -> Result<()> {
 }
 
 pub(crate) fn validate_minor_version(name: &'static str, minor_version: u32) -> Result<()> {
-    if !(proto::NFS4_MINOR_VERSION_SESSION_MIN..=proto::NFS4_MINOR_VERSION_LATEST)
-        .contains(&minor_version)
-    {
+    if !(0..=proto::NFS4_MINOR_VERSION_LATEST).contains(&minor_version) {
         return Err(Error::Protocol(format!(
             "{name} must be in {}..={}",
-            proto::NFS4_MINOR_VERSION_SESSION_MIN,
+            0,
             proto::NFS4_MINOR_VERSION_LATEST
         )));
     }
@@ -152,7 +152,7 @@ pub(crate) fn validate_minor_version(name: &'static str, minor_version: u32) -> 
 }
 
 pub(crate) fn negotiated_minor_versions(max_minor_version: u32) -> impl Iterator<Item = u32> {
-    (proto::NFS4_MINOR_VERSION_SESSION_MIN..=max_minor_version).rev()
+    (0..=max_minor_version).rev()
 }
 
 pub(crate) fn require_minor_version(
@@ -271,10 +271,7 @@ mod tests {
 
     #[test]
     fn validates_supported_session_minor_versions() {
-        assert!(matches!(
-            validate_minor_version("max_minor_version", 0),
-            Err(Error::Protocol(_))
-        ));
+        assert!(validate_minor_version("max_minor_version", 0).is_ok());
         assert!(validate_minor_version("max_minor_version", 1).is_ok());
         assert!(validate_minor_version("max_minor_version", 2).is_ok());
         assert!(matches!(
@@ -298,8 +295,11 @@ mod tests {
 
     #[test]
     fn negotiates_minor_versions_from_high_to_low() {
-        assert_eq!(negotiated_minor_versions(2).collect::<Vec<_>>(), vec![2, 1]);
-        assert_eq!(negotiated_minor_versions(1).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            negotiated_minor_versions(2).collect::<Vec<_>>(),
+            vec![2, 1, 0]
+        );
+        assert_eq!(negotiated_minor_versions(1).collect::<Vec<_>>(), vec![1, 0]);
     }
 
     #[test]
@@ -328,3 +328,9 @@ mod tests {
         assert!(validate_max_dir_entries(1).is_ok());
     }
 }
+
+#[cfg(all(test, any(feature = "blocking", feature = "tokio")))]
+mod v40_tests;
+
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub mod delegation;

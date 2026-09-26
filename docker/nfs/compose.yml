@@ -11,6 +11,8 @@ services:
       NFS_EXPORT_DIR: /srv/nfs-rs/export
       NFS_EXPORT_OPTIONS: "*(rw,sync,no_subtree_check,no_root_squash,fsid=0,insecure)"
       MOUNTD_PORT: "20048"
+      LOCKD_GRACE_TIME: "1"
+      LOCKD_PORT: "32768"
       STATD_PORT: "32765"
       STATD_OUTGOING_PORT: "32766"
       NFSV4_GRACE_TIME: "1"
@@ -27,6 +29,8 @@ services:
       - "20048:20048/udp"
       - "32765:32765/tcp"
       - "32765:32765/udp"
+      - "32768:32768/tcp"
+      - "32768:32768/udp"
     healthcheck:
       test:
         [

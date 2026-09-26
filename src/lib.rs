@@ -46,6 +46,7 @@
 mod error;
 mod retry;
 pub(crate) mod rpc;
+pub mod rpcsec_gss;
 #[cfg(feature = "tokio")]
 mod tokio_rpc;
 pub mod v3;

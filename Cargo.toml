@@ -22,15 +22,22 @@ include = [
 default = ["blocking"]
 blocking = []
 protocol = []
+kerberos = ["dep:libloading"]
 tokio = ["dep:tokio"]
 
 [dependencies]
 libc = "0.2.189"
-tokio = { version = "1.53.1", optional = true, features = ["io-util", "macros", "net", "rt", "time"] }
+libloading = { version = "0.8.9", optional = true }
+tokio = { version = "1.53.1", optional = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [[example]]
 name = "basic"
 path = "examples/basic.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "nsm_probe"
+path = "examples/nsm_probe.rs"
 required-features = ["blocking"]
 
 [[example]]

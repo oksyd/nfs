@@ -5,6 +5,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
+use crate::rpcsec_gss::{GssConfig, GssNegotiation, GssSession};
 use crate::xdr::{Decoder, Encode, Encoder};
 
 pub const RPC_VERSION: u32 = 2;
@@ -32,6 +33,7 @@ const MAX_RECORD_HEADROOM: usize = 1024 * 1024;
 pub enum Auth {
     None,
     Sys(AuthSys),
+    Gss(GssConfig),
 }
 
 impl Auth {
@@ -54,6 +56,11 @@ impl Auth {
                 encoder.write_u32(AUTH_SYS);
                 encoder.write_opaque(&body, 400)?;
             }
+            Self::Gss(_) => {
+                return Err(Error::Protocol(
+                    "RPCSEC_GSS requires an established security context".to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -63,8 +70,8 @@ impl Auth {
 ///
 /// AUTH_SYS carries a machine name, uid, primary gid, and supplementary gids.
 /// It is the default authentication flavor for the high-level clients. It is
-/// not cryptographically secure; deployments that require Kerberos/RPCSEC_GSS
-/// need support outside the current high-level API.
+/// not cryptographically secure; use [`crate::rpcsec_gss::GssConfig`] for
+/// deployments requiring authenticated or encrypted RPC traffic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthSys {
     /// Credential stamp used by the RPC request.
@@ -141,9 +148,17 @@ pub struct RpcClient {
     auth: Auth,
     max_record_size: usize,
     interrupted: bool,
+    gss: Option<GssSession>,
 }
 
 impl RpcClient {
+    pub(crate) fn local_addr(&self) -> Result<std::net::SocketAddr> {
+        Ok(self.stream.local_addr()?)
+    }
+    pub(crate) fn peer_addr(&self) -> Result<std::net::SocketAddr> {
+        Ok(self.stream.peer_addr()?)
+    }
+
     pub fn connect_with_timeout<A: ToSocketAddrs>(
         addr: A,
         auth: Auth,
@@ -163,6 +178,7 @@ impl RpcClient {
             auth,
             max_record_size: DEFAULT_MAX_RECORD_SIZE,
             interrupted: false,
+            gss: None,
         })
     }
 
@@ -188,15 +204,23 @@ impl RpcClient {
         if self.interrupted {
             return Err(Error::RpcConnectionInvalid);
         }
+        self.ensure_gss_context(program, version)?;
         let xid = self.next_xid();
-        let request = encode_call(xid, program, version, procedure, &self.auth, args)?;
+        let request = match &mut self.gss {
+            Some(gss) => gss.encode(xid, procedure, args)?,
+            None => encode_call(xid, program, version, procedure, &self.auth, args)?,
+        };
         self.interrupted = true;
         self.write_record(&request)
             .map_err(|err| Error::OutcomeUnknown(Box::new(err)))?;
         let reply = self
             .read_record()
             .map_err(|err| Error::OutcomeUnknown(Box::new(err)))?;
-        match decode_reply(xid, &reply) {
+        let decoded = match &mut self.gss {
+            Some(gss) => gss.decode(xid, &reply),
+            None => decode_reply(xid, &reply),
+        };
+        match decoded {
             Ok(payload) => {
                 self.interrupted = false;
                 Ok(payload)
@@ -211,6 +235,51 @@ impl RpcClient {
             }
             Err(err) => Err(Error::OutcomeUnknown(Box::new(err))),
         }
+    }
+
+    fn ensure_gss_context(&mut self, program: u32, version: u32) -> Result<()> {
+        let Auth::Gss(config) = &self.auth else {
+            return Ok(());
+        };
+        if self
+            .gss
+            .as_ref()
+            .is_some_and(|gss| gss.matches(program, version))
+        {
+            return Ok(());
+        }
+        let mut negotiation = GssNegotiation::new(config, program, version)?;
+        self.interrupted = true;
+        loop {
+            let xid = self.next_xid();
+            let request = negotiation.request(xid)?;
+            self.write_record(&request)?;
+            let reply = self.read_record()?;
+            if negotiation.accept(xid, &reply)? {
+                break;
+            }
+        }
+        self.gss = Some(negotiation.finish());
+        self.interrupted = false;
+        Ok(())
+    }
+
+    /// Destroys the server-side GSS context. Subsequent calls negotiate a new one.
+    pub(crate) fn destroy_gss_context(&mut self) -> Result<()> {
+        let Some(mut gss) = self.gss.take() else {
+            return Ok(());
+        };
+        if self.interrupted {
+            return Err(Error::RpcConnectionInvalid);
+        }
+        let xid = self.next_xid();
+        let request = gss.destroy(xid)?;
+        self.interrupted = true;
+        self.write_record(&request)?;
+        let reply = self.read_record()?;
+        gss.decode_destroy(xid, &reply)?;
+        self.interrupted = false;
+        Ok(())
     }
 
     fn next_xid(&mut self) -> u32 {

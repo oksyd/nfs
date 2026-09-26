@@ -4,12 +4,21 @@
 //! `host:/export` into a server file handle. The high-level clients hide that
 //! setup and operate on paths inside the mounted export.
 //!
+//! Builders can select TCP or UDP using [`Transport`]. Byte-range locking is
+//! available through the NLMv4 service; see [`nlm`] for monitoring and recovery
+//! semantics.
+//!
 //! Use [`blocking::Client`] with the default `blocking` feature, or
 //! [`tokio::Client`] with the `tokio` feature.
 
 #[cfg(feature = "blocking")]
 pub mod blocking;
+pub(crate) mod blocking_rpc;
 mod client;
+#[cfg(feature = "tokio")]
+pub(crate) mod tokio_rpc;
+mod transport;
+pub use transport::Transport;
 mod mount;
 mod portmap;
 mod proto;
@@ -38,3 +47,12 @@ pub use proto::{
     NFS3_COOKIEVERFSIZE, NFS3_CREATEVERFSIZE, NFS3_FHSIZE, NFS3_NSECONDS_PER_SECOND,
     NFS3_WRITEVERFSIZE, NfsStatus, NfsTime, PathConf, SetAttr, SetTime, StableHow,
 };
+
+pub mod nlm;
+pub use nlm::{NlmHolder, NlmLock, NlmLockRequest, NlmLockToken, NlmStatus};
+
+#[cfg(all(test, any(feature = "blocking", feature = "tokio")))]
+mod transport_tests;
+
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub mod nsm;

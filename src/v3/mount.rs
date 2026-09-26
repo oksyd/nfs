@@ -3,8 +3,9 @@
 use std::net::ToSocketAddrs;
 use std::time::Duration;
 
+use super::blocking_rpc::RpcClient;
 use crate::error::{Error, Result};
-use crate::rpc::{Auth, AuthSys, RpcClient};
+use crate::rpc::{Auth, AuthSys};
 use crate::v3::proto::FileHandle;
 use crate::xdr::{Decode, Decoder, Encode, Encoder};
 
@@ -99,6 +100,18 @@ impl MountClient {
     ) -> Result<Self> {
         Ok(Self {
             rpc: RpcClient::connect_with_timeout(addr, Auth::sys(auth), timeout)?,
+        })
+    }
+
+    /// Connects using the selected RPC transport and authentication flavor.
+    pub fn connect_transport<A: ToSocketAddrs>(
+        addr: A,
+        auth: Auth,
+        timeout: Option<Duration>,
+        transport: super::Transport,
+    ) -> Result<Self> {
+        Ok(Self {
+            rpc: RpcClient::connect_transport(addr, auth, timeout, transport)?,
         })
     }
 

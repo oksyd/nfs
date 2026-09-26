@@ -7,6 +7,150 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::error::{Error, Result};
 use crate::v4::proto::*;
 
+/// NFSv4.0 has independent sequence counters for each open owner.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct V40Owners {
+    sequences: std::collections::HashMap<Vec<u8>, u32>,
+    uncertain: std::collections::HashSet<Vec<u8>>,
+    unconfirmed: std::collections::HashSet<[u8; 12]>,
+    states: std::collections::HashMap<[u8; 12], Vec<u8>>,
+}
+
+impl V40Owners {
+    pub fn is_uncertain(&self, owner: &[u8]) -> bool {
+        self.uncertain.contains(owner)
+    }
+    pub fn needs_confirmation(&self, stateid: StateId) -> bool {
+        self.unconfirmed.contains(&stateid.other)
+    }
+
+    fn owner(&self, operation: &Operation) -> Option<Vec<u8>> {
+        match operation {
+            Operation::Open(args) => Some(args.owner.owner.clone()),
+            Operation::Close { stateid, .. }
+            | Operation::OpenConfirm { stateid, .. }
+            | Operation::OpenDowngrade { stateid, .. } => self.states.get(&stateid.other).cloned(),
+            Operation::Lock(LockArgs {
+                locker: Locker::New { open_stateid, .. },
+                ..
+            }) => self.states.get(&open_stateid.other).cloned(),
+            _ => None,
+        }
+    }
+
+    pub fn prepare(&mut self, operations: &mut [Operation]) -> Result<()> {
+        let mut owners = std::collections::HashSet::new();
+        for operation in operations {
+            if operation.op_code().as_u32() > OpCode::ReleaseLockOwner.as_u32() {
+                return Err(Error::Protocol(format!(
+                    "{} requires NFSv4.1 or later",
+                    operation.op_code().name()
+                )));
+            }
+            let Some(owner) = self.owner(operation) else {
+                continue;
+            };
+            if self.uncertain.contains(&owner) || !owners.insert(owner.clone()) {
+                return Err(Error::Protocol(
+                    "NFSv4.0 open-owner sequence is uncertain after an interrupted request".into(),
+                ));
+            }
+            let next = self.sequences.get(&owner).copied().unwrap_or(1);
+            match operation {
+                Operation::Open(args) => {
+                    args.seqid = next;
+                    // The WANT flags were introduced in NFSv4.1.
+                    args.share_access &= OPEN4_SHARE_ACCESS_BOTH;
+                }
+                Operation::Close { seqid, .. }
+                | Operation::OpenConfirm { seqid, .. }
+                | Operation::OpenDowngrade { seqid, .. } => *seqid = next,
+                Operation::Lock(LockArgs {
+                    locker: Locker::New { open_seqid, .. },
+                    ..
+                }) => *open_seqid = next,
+                _ => {}
+            }
+        }
+        self.uncertain.extend(owners);
+        Ok(())
+    }
+
+    pub fn record(&mut self, operations: &[Operation], response: &CompoundResponse) {
+        // A complete reply proves which operations executed, including an OPEN
+        // skipped because a preceding lookup failed.
+        for operation in operations {
+            if let Some(owner) = self.owner(operation) {
+                self.uncertain.remove(&owner);
+            }
+        }
+        for (operation, result) in operations.iter().zip(&response.results) {
+            let Some(owner) = self.owner(operation) else {
+                continue;
+            };
+            if owner_seqid_status_consumes(result.status()) {
+                let next = self.sequences.entry(owner.clone()).or_insert(1);
+                *next = next.wrapping_add(1);
+            }
+            let stateid = match result {
+                OperationResult::Open {
+                    result: Some(open), ..
+                } => Some(open.stateid),
+                OperationResult::OpenConfirm { stateid, .. }
+                | OperationResult::OpenDowngrade { stateid, .. } => *stateid,
+                _ => None,
+            };
+            if let Some(stateid) = stateid {
+                self.states.insert(stateid.other, owner);
+                if let OperationResult::Open {
+                    result: Some(open), ..
+                } = result
+                    && open.result_flags & OPEN4_RESULT_CONFIRM != 0
+                {
+                    self.unconfirmed.insert(stateid.other);
+                }
+                if let Operation::OpenConfirm { stateid, .. } = operation {
+                    self.unconfirmed.remove(&stateid.other);
+                }
+            }
+            if result.status().is_ok()
+                && let Operation::Close { stateid, .. } = operation
+            {
+                self.states.remove(&stateid.other);
+            }
+        }
+    }
+}
+
+pub(crate) fn response_set_client_id(response: &CompoundResponse) -> Result<SetClientIdResult> {
+    response
+        .results
+        .iter()
+        .find_map(|result| match result {
+            OperationResult::SetClientId {
+                result: Some(value),
+                status: Status::Ok,
+                ..
+            } => Some(value.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| Error::Protocol("SETCLIENTID result missing".into()))
+}
+
+pub(crate) fn response_open_confirm(response: &CompoundResponse) -> Result<StateId> {
+    response
+        .results
+        .iter()
+        .find_map(|result| match result {
+            OperationResult::OpenConfirm {
+                stateid: Some(value),
+                status: Status::Ok,
+            } => Some(*value),
+            _ => None,
+        })
+        .ok_or_else(|| Error::Protocol("OPEN_CONFIRM stateid missing".into()))
+}
+
 pub(crate) fn sequence_succeeded(response: &CompoundResponse) -> bool {
     matches!(
         response.results.first(),

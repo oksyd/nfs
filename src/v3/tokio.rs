@@ -19,10 +19,10 @@ use std::time::Duration;
 use ::tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use ::tokio::net::ToSocketAddrs;
 
+use super::tokio_rpc::RpcClient;
 use crate::error::{Error, Result};
 use crate::retry::RetryPolicy;
 use crate::rpc::{Auth, AuthSys, max_record_size_for_payloads};
-use crate::tokio_rpc::RpcClient;
 use crate::v3::client::{
     advance_offset, append_dir_entries, clamp_dir_size, clamp_io_size, cleanup_error,
     dir_page_from_batch, ensure_distinct_copy_handles, join_path, next_dir_cursor, normalize_path,
@@ -306,6 +306,17 @@ impl MountClient {
         })
     }
 
+    pub(crate) async fn connect_transport<A: ToSocketAddrs>(
+        addr: A,
+        auth: Auth,
+        timeout: Option<Duration>,
+        transport: super::Transport,
+    ) -> Result<Self> {
+        Ok(Self {
+            rpc: RpcClient::connect_transport(addr, auth, timeout, transport).await?,
+        })
+    }
+
     pub(crate) fn set_timeout(&mut self, timeout: Option<Duration>) {
         self.rpc.set_timeout(timeout);
     }
@@ -373,6 +384,11 @@ pub(crate) struct Nfs3Client {
 }
 
 impl Nfs3Client {
+    pub(crate) async fn shutdown(&mut self) -> Result<()> {
+        self.rpc.destroy_gss_context().await
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn connect_with_timeout<A: ToSocketAddrs>(
         addr: A,
         auth: AuthSys,
@@ -380,6 +396,18 @@ impl Nfs3Client {
     ) -> Result<Self> {
         Ok(Self {
             rpc: RpcClient::connect_with_timeout(addr, Auth::sys(auth), timeout).await?,
+            retry_policy: RetryPolicy::default(),
+        })
+    }
+
+    pub(crate) async fn connect_transport<A: ToSocketAddrs>(
+        addr: A,
+        auth: Auth,
+        timeout: Option<Duration>,
+        transport: super::Transport,
+    ) -> Result<Self> {
+        Ok(Self {
+            rpc: RpcClient::connect_transport(addr, auth, timeout, transport).await?,
             retry_policy: RetryPolicy::default(),
         })
     }
@@ -981,6 +1009,9 @@ impl Nfs3Client {
 pub struct ClientBuilder {
     target: RemoteTarget,
     auth: AuthSys,
+    transport: super::Transport,
+    rpc_auth: Option<Auth>,
+    nlm_port: Option<u16>,
     timeout: Option<Duration>,
     mount_port: Option<u16>,
     nfs_port: Option<u16>,
@@ -1000,6 +1031,9 @@ impl ClientBuilder {
                 export: export.into(),
             },
             auth: AuthSys::current(),
+            transport: super::Transport::Tcp,
+            rpc_auth: None,
+            nlm_port: None,
             timeout: Some(Duration::from_secs(30)),
             mount_port: None,
             nfs_port: None,
@@ -1016,6 +1050,9 @@ impl ClientBuilder {
         Ok(Self {
             target: RemoteTarget::parse(target)?,
             auth: AuthSys::current(),
+            transport: super::Transport::Tcp,
+            rpc_auth: None,
+            nlm_port: None,
             timeout: Some(Duration::from_secs(30)),
             mount_port: None,
             nfs_port: None,
@@ -1030,6 +1067,26 @@ impl ClientBuilder {
     /// Sets AUTH_SYS credentials for RPC calls.
     pub fn auth_sys(mut self, auth: AuthSys) -> Self {
         self.auth = auth;
+        self.rpc_auth = None;
+        self
+    }
+
+    /// Selects TCP (default) or UDP for MOUNT, NFS, and port discovery.
+    /// UDP transfer sizes are limited to 60 KiB.
+    pub fn transport(mut self, transport: super::Transport) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Uses RPCSEC_GSS for NFS requests. MOUNT and NLM use AUTH_SYS.
+    pub fn gss_auth(mut self, config: crate::rpcsec_gss::GssConfig) -> Self {
+        self.rpc_auth = Some(Auth::Gss(config));
+        self
+    }
+
+    /// Sets the NLMv4 service port, bypassing portmapper discovery.
+    pub fn nlm_port(mut self, port: u16) -> Self {
+        self.nlm_port = Some(port);
         self
     }
 
@@ -1107,6 +1164,7 @@ pub struct Client {
     mount_port: u16,
     root: FileHandle,
     nfs: Nfs3Client,
+    nlm: Option<super::nlm::TokioNlmClient>,
     fsinfo: Option<FsInfo>,
     read_size: u32,
     write_size: u32,
@@ -1136,8 +1194,108 @@ impl Client {
 
     /// Reconnects using the original builder configuration.
     pub async fn reconnect(&mut self) -> Result<()> {
-        *self = Self::connect_with_builder(self.builder.clone()).await?;
+        let mut replacement = Self::connect_with_builder(self.builder.clone()).await?;
+        if let Some(nlm) = self.nlm.as_mut() {
+            let port = match self.builder.nlm_port {
+                Some(port) => port,
+                None => {
+                    get_port_with_transport(
+                        &self.target.host,
+                        super::nlm::NLM_PROGRAM,
+                        super::nlm::NLM_VERSION,
+                        self.builder.timeout,
+                        self.builder.transport,
+                    )
+                    .await?
+                }
+            };
+            nlm.reconnect(
+                (self.target.host.as_str(), port),
+                self.auth.clone(),
+                self.builder.timeout,
+                self.builder.transport,
+            )
+            .await?;
+        }
+        replacement.nlm = self.nlm.take();
+        *self = replacement;
         Ok(())
+    }
+
+    /// Acquires a nonblocking NLMv4 lock. Locks are advisory and unmonitored;
+    /// explicitly unlock them before disconnecting. A zero length extends to EOF.
+    pub async fn lock(
+        &mut self,
+        path: &str,
+        exclusive: bool,
+        offset: u64,
+        length: u64,
+    ) -> Result<super::NlmLockToken> {
+        let handle = self.resolve(path).await?;
+        self.nlm_client()
+            .await?
+            .lock(handle, exclusive, offset, length)
+            .await
+    }
+
+    /// Checks for a conflicting NLM byte-range lock without acquiring one.
+    pub async fn test_lock(
+        &mut self,
+        path: &str,
+        exclusive: bool,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<super::NlmHolder>> {
+        let handle = self.resolve(path).await?;
+        self.nlm_client()
+            .await?
+            .test_range(handle, exclusive, offset, length)
+            .await
+    }
+
+    /// Releases a lock. The borrowed token remains available if the RPC fails.
+    pub async fn unlock(&mut self, token: &super::NlmLockToken) -> Result<()> {
+        self.nlm_client().await?.unlock(token).await
+    }
+
+    /// Releases all acquired or possibly acquired locks tracked by this client.
+    pub async fn unlock_all(&mut self) -> Result<()> {
+        if let Some(nlm) = self.nlm.as_mut() {
+            nlm.unlock_all().await?;
+        }
+        Ok(())
+    }
+
+    /// Opens the NLMv4 client for explicit requests and server-restart reclaim.
+    pub async fn nlm_client(&mut self) -> Result<&mut super::nlm::TokioNlmClient> {
+        if self.nlm.is_none() {
+            let port = match self.builder.nlm_port {
+                Some(port) => {
+                    validate_port("nlm_port", port)?;
+                    port
+                }
+                None => {
+                    get_port_with_transport(
+                        &self.target.host,
+                        super::nlm::NLM_PROGRAM,
+                        super::nlm::NLM_VERSION,
+                        self.builder.timeout,
+                        self.builder.transport,
+                    )
+                    .await?
+                }
+            };
+            self.nlm = Some(
+                super::nlm::TokioNlmClient::connect(
+                    (self.target.host.as_str(), port),
+                    self.auth.clone(),
+                    self.builder.timeout,
+                    self.builder.transport,
+                )
+                .await?,
+            );
+        }
+        Ok(self.nlm.as_mut().expect("NLM connection initialized"))
     }
 
     pub async fn path_fsinfo(&mut self, path: &str) -> Result<FsInfo> {
@@ -1464,6 +1622,62 @@ impl Client {
     pub async fn append(&mut self, path: &str, data: &[u8]) -> Result<u64> {
         self.append_with_stability(path, data, StableHow::FileSync)
             .await
+    }
+
+    /// Appends while holding an exclusive NLM lock covering the whole file.
+    /// Cooperating writers must use the same locking convention. Contention
+    /// returns `Error::Nlm { status: NlmStatus::Denied }` without writing.
+    pub async fn append_locked(&mut self, path: &str, data: &[u8]) -> Result<u64> {
+        let handle = self.resolve(path).await?;
+        let token = self
+            .nlm_client()
+            .await?
+            .lock(handle.clone(), true, 0, 0)
+            .await?;
+        let result = async {
+            let attr = self.nfs.getattr(&handle).await?;
+            self.write_handle_all(&handle, attr.size, data, StableHow::FileSync)
+                .await?;
+            Ok(data.len() as u64)
+        }
+        .await;
+        let cleanup = self.unlock(&token).await;
+        match result {
+            Ok(written) => {
+                cleanup?;
+                Ok(written)
+            }
+            Err(error) => Err(cleanup_error(error, "unlock after append", cleanup)),
+        }
+    }
+
+    /// Streams an append under an exclusive whole-file NLM lock.
+    /// On cancellation, `unlock_all()` releases the retained lock owner.
+    pub async fn append_from_reader_locked<R: AsyncRead + Unpin + ?Sized>(
+        &mut self,
+        path: &str,
+        reader: &mut R,
+    ) -> Result<u64> {
+        let handle = self.resolve(path).await?;
+        let token = self
+            .nlm_client()
+            .await?
+            .lock(handle.clone(), true, 0, 0)
+            .await?;
+        let result = async {
+            let attr = self.nfs.getattr(&handle).await?;
+            self.write_handle_from_reader_at(&handle, attr.size, reader, StableHow::FileSync)
+                .await
+        }
+        .await;
+        let cleanup = self.unlock(&token).await;
+        match result {
+            Ok(written) => {
+                cleanup?;
+                Ok(written)
+            }
+            Err(error) => Err(cleanup_error(error, "unlock after reader append", cleanup)),
+        }
     }
 
     pub async fn append_with_stability(
@@ -2044,11 +2258,14 @@ impl Client {
         Ok(entries)
     }
 
-    pub async fn unmount(self) -> Result<()> {
-        let mut mount = MountClient::connect_with_timeout(
+    pub async fn unmount(mut self) -> Result<()> {
+        self.unlock_all().await?;
+        self.nfs.shutdown().await?;
+        let mut mount = MountClient::connect_transport(
             (self.target.host.as_str(), self.mount_port),
-            self.auth.clone(),
+            Auth::sys(self.auth.clone()),
             self.builder.timeout,
+            self.builder.transport,
         )
         .await?;
         mount.set_timeout(self.builder.timeout);
@@ -2057,9 +2274,17 @@ impl Client {
 
     async fn connect_with_builder(builder: ClientBuilder) -> Result<Self> {
         validate_remote_target(&builder.target)?;
-        let read_size_limit = validate_transfer_size("read_size", builder.read_size_limit)?;
-        let write_size_limit = validate_transfer_size("write_size", builder.write_size_limit)?;
-        let dir_size_limit = validate_transfer_size("dir_size", builder.dir_size_limit)?;
+        let read_size_limit = builder.transport.transfer_limit(validate_transfer_size(
+            "read_size",
+            builder.read_size_limit,
+        )?);
+        let write_size_limit = builder.transport.transfer_limit(validate_transfer_size(
+            "write_size",
+            builder.write_size_limit,
+        )?);
+        let dir_size_limit = builder
+            .transport
+            .transfer_limit(validate_transfer_size("dir_size", builder.dir_size_limit)?);
         validate_max_dir_entries(builder.max_dir_entries)?;
 
         let stored_builder = builder.clone();
@@ -2069,20 +2294,22 @@ impl Client {
                 port
             }
             None => {
-                get_tcp_port_with_timeout(
+                get_port_with_transport(
                     &builder.target.host,
                     MOUNT_PROGRAM,
                     MOUNT_VERSION,
                     builder.timeout,
+                    builder.transport,
                 )
                 .await?
             }
         };
 
-        let mut mount = MountClient::connect_with_timeout(
+        let mut mount = MountClient::connect_transport(
             (builder.target.host.as_str(), mount_port),
-            builder.auth.clone(),
+            Auth::sys(builder.auth.clone()),
             builder.timeout,
+            builder.transport,
         )
         .await?;
         mount.set_timeout(builder.timeout);
@@ -2100,20 +2327,25 @@ impl Client {
                 }
                 port
             }
-            None => get_tcp_port_with_timeout(
+            None => get_port_with_transport(
                 &builder.target.host,
                 NFS_PROGRAM,
                 NFS_VERSION,
                 builder.timeout,
+                builder.transport,
             )
             .await
             .unwrap_or(NFS_PORT),
         };
 
-        let mut nfs = match Nfs3Client::connect_with_timeout(
+        let mut nfs = match Nfs3Client::connect_transport(
             (builder.target.host.as_str(), nfs_port),
-            builder.auth.clone(),
+            builder
+                .rpc_auth
+                .clone()
+                .unwrap_or_else(|| Auth::sys(builder.auth.clone())),
             builder.timeout,
+            builder.transport,
         )
         .await
         {
@@ -2159,6 +2391,7 @@ impl Client {
             mount_port,
             root: mount_info.file_handle,
             nfs,
+            nlm: None,
             fsinfo: Some(fsinfo),
             read_size,
             write_size,
@@ -2429,4 +2662,28 @@ impl Client {
             }
         }
     }
+}
+
+pub(crate) async fn get_port_with_transport(
+    host: &str,
+    program: u32,
+    version: u32,
+    timeout: Option<Duration>,
+    transport: super::Transport,
+) -> Result<u16> {
+    let rpc =
+        RpcClient::connect_transport((host, PMAP_PORT), Auth::none(), timeout, transport).await?;
+    let mut client = PortmapperClient { rpc };
+    let port = client
+        .get_port(Mapping {
+            program,
+            version,
+            protocol: transport.protocol(),
+            port: 0,
+        })
+        .await?;
+    if port == 0 {
+        return Err(Error::PortUnavailable { program, version });
+    }
+    Ok(port)
 }
