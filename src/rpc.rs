@@ -2,10 +2,10 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
-use crate::rpcsec_gss::{GssConfig, GssNegotiation, GssSession};
+use crate::rpcsec_gss::{GssConfig, GssNegotiation, SharedSession};
 use crate::xdr::{Decoder, Encode, Encoder};
 
 pub const RPC_VERSION: u32 = 2;
@@ -29,18 +29,28 @@ pub(crate) const FRAGMENT_LEN_MASK: u32 = 0x7fff_ffff;
 pub(crate) const DEFAULT_MAX_RECORD_SIZE: usize = 64 * 1024 * 1024;
 const MAX_RECORD_HEADROOM: usize = 1024 * 1024;
 
+/// Authentication mechanism for an ONC RPC connection.
+///
+/// Use [`AuthSys::current`] with [`Auth::sys`] for a trusted host or supply a
+/// [`GssConfig`](crate::rpcsec_gss::GssConfig) to negotiate per-connection RPCSEC_GSS
+/// protection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Auth {
+    /// AUTH_NONE sends no caller identity, as used for portmapper queries.
     None,
+    /// AUTH_SYS sends the numeric user and group IDs supplied by the client.
     Sys(AuthSys),
+    /// RPCSEC_GSS negotiates a context and applies the configured protection to calls.
     Gss(GssConfig),
 }
 
 impl Auth {
+    /// Selects anonymous RPC credentials.
     pub fn none() -> Self {
         Self::None
     }
 
+    /// Uses the supplied AUTH_SYS identity for RPC calls.
     pub fn sys(auth: AuthSys) -> Self {
         Self::Sys(auth)
     }
@@ -93,6 +103,13 @@ impl AuthSys {
     /// name is truncated at a UTF-8 boundary to [`AUTH_SYS_MACHINE_NAME_MAX`]
     /// bytes. Supplementary groups have the primary gid removed, duplicates
     /// removed, and at most [`AUTH_SYS_MAX_GROUPS`] groups retained.
+    ///
+    /// ```
+    /// use nfs::AuthSys;
+    ///
+    /// let auth = AuthSys::new("worker", 1000, 100, vec![100, 200, 200]);
+    /// assert_eq!(auth.gids, vec![200]);
+    /// ```
     pub fn new(machine_name: impl Into<String>, uid: u32, gid: u32, gids: Vec<u32>) -> Self {
         Self {
             stamp: default_stamp(),
@@ -141,22 +158,161 @@ impl Encode for AuthSys {
     }
 }
 
+#[cfg(not(feature = "tls"))]
+type Stream = TcpStream;
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+enum Stream {
+    Plain(TcpStream),
+    Secure(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+#[cfg(feature = "tls")]
+impl From<TcpStream> for Stream {
+    fn from(stream: TcpStream) -> Self {
+        Self::Plain(stream)
+    }
+}
+#[cfg(feature = "tls")]
+impl std::ops::Deref for Stream {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            Self::Secure(s) => s.get_ref(),
+        }
+    }
+}
+#[cfg(feature = "tls")]
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Secure(s) => s.read(buf),
+        }
+    }
+}
+#[cfg(feature = "tls")]
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Secure(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Secure(s) => s.flush(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Channel {
+    Tcp(Stream),
+    #[cfg(feature = "rdma")]
+    Rdma {
+        local: std::net::SocketAddr,
+        peer: std::net::SocketAddr,
+        client: Box<crate::rdma::Client>,
+    },
+}
+impl Channel {
+    fn tcp(&mut self) -> io::Result<&mut Stream> {
+        match self {
+            Self::Tcp(s) => Ok(s),
+            #[cfg(feature = "rdma")]
+            Self::Rdma { .. } => Err(io::Error::other("RPC record framing requires TCP")),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct RpcClient {
-    stream: TcpStream,
+    channel: Channel,
     xid: u32,
     auth: Auth,
     max_record_size: usize,
     interrupted: bool,
-    gss: Option<GssSession>,
+    gss: Option<SharedSession>,
+    #[cfg(feature = "ssv")]
+    pub(crate) ssv: Option<SharedSession>,
+    #[cfg(feature = "ssv")]
+    use_ssv: bool,
+    operation_timeout: Option<Duration>,
+    operation_deadline: Option<Instant>,
 }
 
 impl RpcClient {
+    #[cfg(feature = "ssv")]
+    pub(crate) fn select_protection(&mut self, ops: &[crate::v4::OpCode]) {
+        use crate::v4::OpCode;
+        self.use_ssv = self.ssv.is_some()
+            && ops.iter().any(|op| {
+                matches!(
+                    op,
+                    OpCode::CreateSession
+                        | OpCode::BindConnToSession
+                        | OpCode::DestroySession
+                        | OpCode::DestroyClientId
+                        | OpCode::BackchannelCtl
+                        | OpCode::DelegPurge
+                )
+            });
+    }
+    pub(crate) fn callback_security(&self) -> Option<SharedSession> {
+        self.gss.clone()
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn secure(
+        mut self,
+        tls: Option<&crate::tls::ClientConfig>,
+        program: u32,
+        version: u32,
+    ) -> Result<Self> {
+        let Some(tls) = tls else {
+            return Ok(self);
+        };
+        if matches!(self.auth, Auth::Gss(_)) {
+            return Err(Error::Protocol(
+                "RPC-with-TLS does not support RPCSEC_GSS channel binding".into(),
+            ));
+        }
+        let xid = self.next_xid();
+        let cap = self.max_record_size;
+        self.max_record_size = 1024;
+        self.write_record(&crate::tls::probe(xid, program, version))?;
+        let reply = self.read_record()?;
+        self.max_record_size = cap;
+        crate::tls::verify(xid, &reply)?;
+        let Channel::Tcp(Stream::Plain(mut socket)) = self.channel else {
+            return Err(Error::Protocol("duplicate RPC-with-TLS negotiation".into()));
+        };
+        let mut conn = rustls::ClientConnection::new(tls.config.clone(), tls.name.clone())
+            .map_err(io::Error::other)?;
+        while conn.is_handshaking() {
+            conn.complete_io(&mut socket)?;
+        }
+        crate::tls::check(&conn)?;
+        let stream = rustls::StreamOwned::new(conn, socket);
+        self.channel = Channel::Tcp(Stream::Secure(Box::new(stream)));
+        Ok(self)
+    }
+
     pub(crate) fn local_addr(&self) -> Result<std::net::SocketAddr> {
-        Ok(self.stream.local_addr()?)
+        match &self.channel {
+            Channel::Tcp(stream) => Ok(stream.local_addr()?),
+            #[cfg(feature = "rdma")]
+            Channel::Rdma { local, .. } => Ok(*local),
+        }
     }
     pub(crate) fn peer_addr(&self) -> Result<std::net::SocketAddr> {
-        Ok(self.stream.peer_addr()?)
+        match &self.channel {
+            Channel::Tcp(stream) => Ok(stream.peer_addr()?),
+            #[cfg(feature = "rdma")]
+            Channel::Rdma { peer, .. } => Ok(*peer),
+        }
     }
 
     pub fn connect_with_timeout<A: ToSocketAddrs>(
@@ -164,7 +320,16 @@ impl RpcClient {
         auth: Auth,
         timeout: Option<Duration>,
     ) -> Result<Self> {
-        let stream = connect_tcp_stream(addr, timeout)?;
+        Self::connect_with_reserved_port(addr, auth, timeout, false)
+    }
+
+    pub fn connect_with_reserved_port<A: ToSocketAddrs>(
+        addr: A,
+        auth: Auth,
+        timeout: Option<Duration>,
+        reserved_port: bool,
+    ) -> Result<Self> {
+        let stream = connect_tcp_stream(addr, timeout, reserved_port)?;
         let client = Self::new(stream, auth)?;
         client.set_timeout(timeout)?;
         Ok(client)
@@ -172,24 +337,76 @@ impl RpcClient {
 
     pub fn new(stream: TcpStream, auth: Auth) -> Result<Self> {
         stream.set_nodelay(true)?;
-        Ok(Self {
-            stream,
+        #[cfg(feature = "tls")]
+        let stream = stream.into();
+        Ok(Self::from_channel(Channel::Tcp(stream), auth))
+    }
+    #[cfg(feature = "rdma")]
+    pub(crate) fn rdma(
+        connection: crate::rdma::Connection,
+        auth: Auth,
+        timeout: Option<Duration>,
+        reserved: bool,
+    ) -> Result<Self> {
+        let channel = Channel::Rdma {
+            local: connection.local,
+            peer: connection.peer,
+            client: Box::new(connection.into_client(auth.clone(), timeout, reserved)?),
+        };
+        Ok(Self::from_channel(channel, auth))
+    }
+    fn from_channel(channel: Channel, auth: Auth) -> Self {
+        Self {
+            channel,
             xid: default_stamp(),
             auth,
             max_record_size: DEFAULT_MAX_RECORD_SIZE,
             interrupted: false,
             gss: None,
-        })
+            #[cfg(feature = "ssv")]
+            ssv: None,
+            #[cfg(feature = "ssv")]
+            use_ssv: false,
+            operation_timeout: None,
+            operation_deadline: None,
+        }
     }
 
     pub fn set_timeout(&self, timeout: Option<Duration>) -> Result<()> {
-        self.stream.set_read_timeout(timeout)?;
-        self.stream.set_write_timeout(timeout)?;
-        Ok(())
+        match &self.channel {
+            Channel::Tcp(stream) => {
+                stream.set_read_timeout(timeout)?;
+                stream.set_write_timeout(timeout)?;
+                Ok(())
+            }
+            #[cfg(feature = "rdma")]
+            Channel::Rdma { client, .. } => client.set_timeout(timeout),
+        }
     }
 
+    /// An opt-in total deadline, including GSS negotiation and all record
+    /// fragments. Server copy workers use it to guarantee bounded shutdown.
+    #[cfg(any(test, feature = "server"))]
+    pub(crate) fn set_operation_timeout(&mut self, timeout: Duration) {
+        self.operation_timeout = Some(timeout);
+    }
+    fn begin_operation(&mut self) -> Result<()> {
+        self.operation_deadline = self
+            .operation_timeout
+            .map(|timeout| {
+                Instant::now()
+                    .checked_add(timeout)
+                    .ok_or_else(|| Error::Protocol("RPC operation deadline overflow".into()))
+            })
+            .transpose()?;
+        Ok(())
+    }
     pub fn set_max_record_size(&mut self, max_record_size: usize) -> Result<()> {
         validate_max_record_size(max_record_size)?;
+        #[cfg(feature = "rdma")]
+        if let Channel::Rdma { client, .. } = &mut self.channel {
+            client.set_max_record_size(max_record_size)?;
+        }
         self.max_record_size = max_record_size;
         Ok(())
     }
@@ -201,13 +418,32 @@ impl RpcClient {
         procedure: u32,
         args: &T,
     ) -> Result<Vec<u8>> {
+        #[cfg(feature = "rdma")]
+        if let Channel::Rdma { client, .. } = &mut self.channel {
+            return client.call(program, version, procedure, args);
+        }
         if self.interrupted {
             return Err(Error::RpcConnectionInvalid);
         }
-        self.ensure_gss_context(program, version)?;
+        self.begin_operation()?;
+        #[cfg(feature = "ssv")]
+        let use_ssv = std::mem::take(&mut self.use_ssv);
+        #[cfg(not(feature = "ssv"))]
+        let use_ssv = false;
+        if !use_ssv {
+            self.ensure_gss_context(program, version)?;
+        }
         let xid = self.next_xid();
-        let request = match &mut self.gss {
-            Some(gss) => gss.encode(xid, procedure, args)?,
+        #[cfg(feature = "ssv")]
+        let security = if use_ssv {
+            self.ssv.clone()
+        } else {
+            self.gss.clone()
+        };
+        #[cfg(not(feature = "ssv"))]
+        let security = self.gss.clone();
+        let request = match &security {
+            Some(gss) => gss.lock()?.encode(xid, procedure, args)?,
             None => encode_call(xid, program, version, procedure, &self.auth, args)?,
         };
         self.interrupted = true;
@@ -216,8 +452,8 @@ impl RpcClient {
         let reply = self
             .read_record()
             .map_err(|err| Error::OutcomeUnknown(Box::new(err)))?;
-        let decoded = match &mut self.gss {
-            Some(gss) => gss.decode(xid, &reply),
+        let decoded = match &security {
+            Some(gss) => gss.lock()?.decode(xid, &reply),
             None => decode_reply(xid, &reply),
         };
         match decoded {
@@ -241,11 +477,10 @@ impl RpcClient {
         let Auth::Gss(config) = &self.auth else {
             return Ok(());
         };
-        if self
-            .gss
-            .as_ref()
-            .is_some_and(|gss| gss.matches(program, version))
-        {
+        if self.gss.as_ref().is_some_and(|gss| {
+            gss.lock()
+                .is_ok_and(|session| session.matches(program, version))
+        }) {
             return Ok(());
         }
         let mut negotiation = GssNegotiation::new(config, program, version)?;
@@ -259,25 +494,30 @@ impl RpcClient {
                 break;
             }
         }
-        self.gss = Some(negotiation.finish());
+        self.gss = Some(SharedSession::new(negotiation.finish()));
         self.interrupted = false;
         Ok(())
     }
 
     /// Destroys the server-side GSS context. Subsequent calls negotiate a new one.
     pub(crate) fn destroy_gss_context(&mut self) -> Result<()> {
-        let Some(mut gss) = self.gss.take() else {
+        #[cfg(feature = "rdma")]
+        if let Channel::Rdma { client, .. } = &mut self.channel {
+            return client.destroy_gss_context();
+        }
+        let Some(gss) = self.gss.take() else {
             return Ok(());
         };
         if self.interrupted {
             return Err(Error::RpcConnectionInvalid);
         }
+        self.begin_operation()?;
         let xid = self.next_xid();
-        let request = gss.destroy(xid)?;
+        let request = gss.lock()?.destroy(xid)?;
         self.interrupted = true;
         self.write_record(&request)?;
         let reply = self.read_record()?;
-        gss.decode_destroy(xid, &reply)?;
+        gss.lock()?.decode_destroy(xid, &reply)?;
         self.interrupted = false;
         Ok(())
     }
@@ -303,17 +543,57 @@ impl RpcClient {
             max: FRAGMENT_LEN_MASK as usize,
         })?;
         let header = LAST_FRAGMENT | len;
-        self.stream.write_all(&header.to_be_bytes())?;
-        self.stream.write_all(payload)?;
-        self.stream.flush()?;
+        self.write_all_deadline(&header.to_be_bytes())?;
+        self.write_all_deadline(payload)?;
+        self.channel.tcp()?.flush()?;
         Ok(())
     }
 
+    fn remaining_operation_time(&self) -> io::Result<Duration> {
+        self.operation_deadline
+            .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "RPC operation deadline exceeded")
+            })
+    }
+    fn read_exact_deadline(&mut self, mut bytes: &mut [u8]) -> io::Result<()> {
+        if self.operation_deadline.is_none() {
+            return self.channel.tcp()?.read_exact(bytes);
+        }
+        while !bytes.is_empty() {
+            let remaining = self.remaining_operation_time()?;
+            self.channel.tcp()?.set_read_timeout(Some(remaining))?;
+            match self.channel.tcp()?.read(bytes) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(count) => bytes = &mut bytes[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+    fn write_all_deadline(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        if self.operation_deadline.is_none() {
+            return self.channel.tcp()?.write_all(bytes);
+        }
+        while !bytes.is_empty() {
+            let remaining = self.remaining_operation_time()?;
+            self.channel.tcp()?.set_write_timeout(Some(remaining))?;
+            match self.channel.tcp()?.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => bytes = &bytes[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
     fn read_record(&mut self) -> Result<Vec<u8>> {
         let mut record = Vec::new();
         loop {
             let mut header_bytes = [0; 4];
-            self.stream.read_exact(&mut header_bytes)?;
+            self.read_exact_deadline(&mut header_bytes)?;
             let header = u32::from_be_bytes(header_bytes);
             let is_last = (header & LAST_FRAGMENT) != 0;
             let fragment_len = (header & FRAGMENT_LEN_MASK) as usize;
@@ -340,7 +620,7 @@ impl RpcClient {
 
             let start = record.len();
             record.resize(next_len, 0);
-            self.stream.read_exact(&mut record[start..])?;
+            self.read_exact_deadline(&mut record[start..])?;
 
             if is_last {
                 return Ok(record);
@@ -349,14 +629,35 @@ impl RpcClient {
     }
 }
 
-fn connect_tcp_stream<A: ToSocketAddrs>(addr: A, timeout: Option<Duration>) -> Result<TcpStream> {
-    let Some(timeout) = timeout else {
+pub(crate) fn connect_tcp_stream<A: ToSocketAddrs>(
+    addr: A,
+    timeout: Option<Duration>,
+    reserved_port: bool,
+) -> Result<TcpStream> {
+    if !reserved_port && timeout.is_none() {
         return Ok(TcpStream::connect(addr)?);
-    };
+    }
 
     let mut last_error = None;
     for socket_addr in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&socket_addr, timeout) {
+        let result = if reserved_port {
+            (|| -> io::Result<TcpStream> {
+                let socket = socket2::Socket::new(
+                    socket2::Domain::for_address(socket_addr),
+                    socket2::Type::STREAM,
+                    Some(socket2::Protocol::TCP),
+                )?;
+                crate::socket::bind_reserved_port(socket_addr, |local| socket.bind(&local.into()))?;
+                match timeout {
+                    Some(timeout) => socket.connect_timeout(&socket_addr.into(), timeout)?,
+                    None => socket.connect(&socket_addr.into())?,
+                }
+                Ok(socket.into())
+            })()
+        } else {
+            TcpStream::connect_timeout(&socket_addr, timeout.expect("timeout was checked"))
+        };
+        match result {
             Ok(stream) => return Ok(stream),
             Err(err) => last_error = Some(err),
         }
@@ -596,6 +897,40 @@ fn normalized_machine_name_len(machine_name: &str) -> usize {
 mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn opt_in_operation_deadline_stops_a_trickled_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sender = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(&(LAST_FRAGMENT | 128).to_be_bytes())
+                .unwrap();
+            for _ in 0..128 {
+                if stream.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut rpc =
+            RpcClient::connect_with_timeout(address, Auth::None, Some(Duration::from_secs(1)))
+                .unwrap();
+        rpc.set_operation_timeout(Duration::from_millis(100));
+        let started = Instant::now();
+        assert!(matches!(
+            rpc.call(100003, 4, 0, &()),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            rpc.call(100003, 4, 0, &()),
+            Err(Error::RpcConnectionInvalid)
+        ));
+        drop(rpc);
+        sender.join().unwrap();
+    }
 
     #[test]
     fn record_limit_keeps_default_for_small_payloads() {

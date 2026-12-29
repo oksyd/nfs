@@ -2,8 +2,8 @@
 name = "nfs"
 version = "0.1.4"
 edition = "2024"
-rust-version = "1.98.1"
-description = "A userspace NFSv3 and NFSv4 client library."
+rust-version = "1.101.0"
+description = "Userspace NFS clients and an embeddable NFSv3/NFSv4.0/4.1/4.2 server."
 license = "Apache-2.0"
 readme = "README.md"
 documentation = "https://docs.rs/nfs"
@@ -18,21 +18,62 @@ include = [
     "tests/**/*.rs",
 ]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["blocking"]
 blocking = []
+server = ["dep:getrandom"]
 protocol = []
+rdma = ["protocol"]
+ssv = ["dep:hmac", "dep:sha2", "dep:aes", "dep:cbc", "dep:zeroize", "dep:getrandom"]
 kerberos = ["dep:libloading"]
 tokio = ["dep:tokio"]
+tls = ["dep:rustls"]
+tokio-tls = ["tokio", "tls", "dep:tokio-rustls"]
 
 [dependencies]
-libc = "0.2.189"
-libloading = { version = "0.8.9", optional = true }
-tokio = { version = "1.53.1", optional = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+aes = { version = "0.9.4", default-features = false, optional = true, features = ["zeroize"] }
+cbc = { version = "0.2.1", default-features = false, optional = true, features = ["zeroize"] }
+hmac = { version = "0.13.0", default-features = false, optional = true, features = ["zeroize"] }
+sha2 = { version = "0.11.3", default-features = false, optional = true }
+zeroize = { version = "1.9.2", default-features = false, optional = true, features = ["alloc"] }
+rustls = { version = "0.23.49", default-features = false, optional = true, features = ["std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
+getrandom = { version = "0.4.4", default-features = false, optional = true }
+libc = { version = "0.2.192", default-features = false }
+libloading = { version = "0.9.1", default-features = false, optional = true }
+socket2 = { version = "0.6.7", default-features = false }
+tokio = { version = "1.55.1", default-features = false, optional = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "ring"] }
+
+[[example]]
+name = "server"
+path = "examples/server.rs"
+required-features = ["server"]
+
+[[example]]
+name = "failover"
+path = "examples/failover.rs"
+required-features = ["server"]
+
+[[example]]
+name = "copy_offload"
+path = "examples/copy_offload.rs"
+required-features = ["blocking"]
 
 [[example]]
 name = "basic"
 path = "examples/basic.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "download"
+path = "examples/download.rs"
 required-features = ["blocking"]
 
 [[example]]

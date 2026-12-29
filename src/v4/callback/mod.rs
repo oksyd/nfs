@@ -3,13 +3,58 @@
 //! A handler must invalidate cached state before acknowledging a recall. The
 //! callback runs on a dedicated worker, including while the foreground is idle.
 //! Implementations must not wait for the foreground RPC which caused a recall.
+//!
+//! Use [`CallbackServer::listen`] for an NFSv4.0 listener and
+//! [`CallbackServer::backchannel`] to bind a connection to an existing
+//! session. For a custom transport, share one [`CallbackDispatcher`] for
+//! the session and call [`CallbackDispatcher::reply_sent`] after transmission.
+//!
+//! Managed callbacks on NFSv4.1 and v4.2 negotiate RPCSEC_GSS automatically
+//! when the client uses GSS. They share the forechannel security context,
+//! with a separate handle and replay window. On NFSv4.0 the server initiates
+//! an independent context. Configure [`DirectGss`] using `ClientBuilder::callback_gss`
+//! or [`CallbackServer::listen_gss`] with the exact server principal.
+//!
+//! # Recording a delegation recall
+//!
+//! Invalidate a matching grant before acknowledging it. A separate worker can
+//! drain the pending queue and return grants on the forechannel. If the
+//! registry is busy, ask the server to retry.
+//!
+//! ```
+//! use nfs::v4::{FileHandle, StateId, Status, callback::CallbackHandler};
+//! use std::sync::Mutex;
+//!
+//! struct Recall {
+//!     active: Mutex<Option<(FileHandle, StateId)>>,
+//!     pending: Mutex<Vec<(FileHandle, StateId)>>,
+//! }
+//!
+//! impl CallbackHandler for Recall {
+//!     fn recall(&self, file: &FileHandle, id: StateId, _: bool) -> Status {
+//!         let Ok(mut active) = self.active.try_lock() else { return Status::Delay };
+//!         if active.as_ref().is_none_or(|(fh, state)| fh != file || *state != id) {
+//!             return Status::BadStateId;
+//!         }
+//!         let Ok(mut pending) = self.pending.try_lock() else { return Status::Delay };
+//!         *active = None;
+//!         pending.push((file.clone(), id));
+//!         Status::Ok
+//!     }
+//! }
+//! ```
 
 use std::sync::{Arc, Mutex};
 
 use super::proto::*;
+use crate::rpcsec_gss::{
+    Credential, RPCSEC_GSS, SequenceWindow, SharedSession, protect, unprotect,
+};
 use crate::xdr::{Decode, Decoder, Encode, Encoder};
 use crate::{Error, Result};
 
+mod gss;
+pub use gss::DirectGss;
 mod server;
 pub use server::CallbackServer;
 #[cfg(test)]
@@ -23,20 +68,30 @@ const MAX_OPS: u32 = 16;
 /// Scope of a server request to return layouts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayoutRecall {
+    /// Recall a range of one file's layout.
     File {
+        /// File handle issued by the metadata server.
         handle: FileHandle,
+        /// First byte of the range to return.
         offset: u64,
+        /// Range length in bytes. The value `u64::MAX` extends through EOF.
         length: u64,
+        /// Layout state ID from the recall. Use it only after sending the callback reply.
         stateid: StateId,
     },
+    /// Recall all matching layouts in one filesystem.
     Filesystem {
+        /// Major component of the filesystem identifier.
         major: u64,
+        /// Minor component of the filesystem identifier.
         minor: u64,
     },
+    /// Recall matching layouts across all filesystems.
     All,
 }
 
-/// Application actions for callbacks. Unimplemented operations are rejected.
+/// Application actions for callbacks. By default, operations requiring known
+/// state are rejected and CB_RECALL_ANY is acknowledged.
 ///
 /// Return `Ok` only after recording the recall; return state to the server on a
 /// separate forechannel. Do not perform blocking forechannel calls inside these
@@ -45,6 +100,22 @@ pub trait CallbackHandler: Send + Sync + 'static {
     /// Called after the complete RPC reply has been written to the channel.
     /// Stateids supplied by a layout recall must not be used before this hook.
     fn reply_sent(&self) {}
+    /// Records completion before acknowledging CB_OFFLOAD. The stateid and
+    /// filehandle together identify the asynchronous operation.
+    fn offload(
+        &self,
+        _handle: &FileHandle,
+        _stateid: StateId,
+        _result: OffloadStatusResult,
+    ) -> Status {
+        Status::NotSupported
+    }
+    /// Supplies locally cached attributes requested by CB_GETATTR.
+    ///
+    /// # Errors
+    ///
+    /// Return an NFSv4 status if the delegated file or requested information cannot be served.
+    /// The default returns [`Status::BadHandle`].
     fn getattr(
         &self,
         _handle: &FileHandle,
@@ -52,9 +123,13 @@ pub trait CallbackHandler: Send + Sync + 'static {
     ) -> std::result::Result<Fattr, Status> {
         Err(Status::BadHandle)
     }
+    /// Records CB_RECALL for a delegation. The truncate flag signals a pending truncation. Stop
+    /// using the grant before acknowledging the recall.
     fn recall(&self, _handle: &FileHandle, _stateid: StateId, _truncate: bool) -> Status {
         Status::BadStateId
     }
+    /// Records CB_LAYOUTRECALL for the indicated layout type, I/O mode and scope. The change
+    /// flag indicates that layout information has changed.
     fn layout_recall(
         &self,
         _layout_type: LayoutType,
@@ -64,6 +139,8 @@ pub trait CallbackHandler: Send + Sync + 'static {
     ) -> Status {
         Status::NoMatchingLayout
     }
+    /// Handles CB_RECALL_ANY by reducing the selected classes of cached objects toward the
+    /// requested retention count. The default acknowledges without retaining any callback state.
     fn recall_any(&self, _objects_to_keep: u32, _types: &Bitmap) -> Status {
         Status::Ok
     }
@@ -91,6 +168,8 @@ struct Slot {
 
 /// Stateful callback RPC dispatcher, including one backchannel replay slot.
 pub struct CallbackDispatcher {
+    channel: Option<gss::Channel>,
+    window: Mutex<SequenceWindow>,
     send_lock: Mutex<()>,
     program: u32,
     ident: u32,
@@ -100,6 +179,11 @@ pub struct CallbackDispatcher {
 }
 
 impl CallbackDispatcher {
+    /// Creates a dispatcher for a callback program and handler.
+    ///
+    /// Pass no session and the negotiated callback identifier for NFSv4.0. For NFSv4.1 and
+    /// later, supply the session ID used by CB_SEQUENCE. Share the dispatcher across connections
+    /// of the same backchannel to preserve replay protection.
     pub fn new(
         program: u32,
         ident: u32,
@@ -108,12 +192,20 @@ impl CallbackDispatcher {
     ) -> Self {
         Self {
             send_lock: Mutex::new(()),
+            channel: None,
+            window: Mutex::new(SequenceWindow::default()),
             program,
             ident,
             session,
             handler,
             slot: Mutex::new(Slot::default()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_reverse(mut self, session: SharedSession) -> Self {
+        self.channel = Some(gss::Channel::Reverse(session));
+        self
     }
 
     /// Acknowledges transmission when embedding this dispatcher in a transport.
@@ -124,6 +216,15 @@ impl CallbackDispatcher {
     }
 
     /// Processes one complete RPC record (without its TCP record marker).
+    ///
+    /// Write the encoded reply before calling [`Self::reply_sent`]. An RPC or
+    /// NFS error sent to the peer can itself be a successful dispatch.
+    /// An empty result discards a replay. Skip transmission and the reply hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record exceeds the size limit, cannot be
+    /// decoded as a call or the response cannot be encoded.
     pub fn dispatch(&self, record: &[u8]) -> Result<Vec<u8>> {
         if record.len() > MAX_RECORD {
             return Err(Error::RpcRecordTooLarge {
@@ -148,8 +249,98 @@ impl CallbackDispatcher {
         let procedure = d.read_u32()?;
         let flavor = d.read_u32()?;
         let credentials = d.read_opaque(400)?;
+        let header = &record[..d.position()];
         let verifier_flavor = d.read_u32()?;
         let verifier = d.read_opaque(400)?;
+        let payload = &record[d.position()..];
+        if let Some(channel) = &self.channel {
+            let Some(cred) = Credential::decode(credentials)
+                .filter(|c| flavor == RPCSEC_GSS && c.sequence < 0x80000000)
+            else {
+                return Ok(auth_error(xid, 1));
+            };
+            let mut window = self
+                .window
+                .lock()
+                .map_err(|_| Error::Protocol("callback replay window unavailable".into()))?;
+            if let gss::Channel::Direct(inner) = channel
+                && matches!(cred.control, 1 | 2)
+            {
+                if program != self.program
+                    || version != 1
+                    || procedure != 0
+                    || verifier_flavor != 0
+                    || !verifier.is_empty()
+                {
+                    return Ok(auth_error(xid, 1));
+                }
+                let mut direct = inner
+                    .lock()
+                    .map_err(|_| Error::Protocol("callback GSS lock failed".into()))?;
+                return match direct.establish(xid, &cred, payload) {
+                    Ok(reply) => Ok(reply),
+                    Err(_) => {
+                        direct.destroy();
+                        Ok(auth_error(xid, 13))
+                    }
+                };
+            }
+            let destroy = cred.control == 3;
+            if verifier_flavor != RPCSEC_GSS
+                || (destroy
+                    && (program != self.program
+                        || version != 1
+                        || procedure != 0
+                        || !payload.is_empty()))
+            {
+                return Ok(auth_error(xid, 3));
+            }
+            if window.seen(cred.sequence) {
+                return Ok(Vec::new());
+            }
+            let Ok(plain) = channel.callback(&cred, |ctx| {
+                ctx.verify_mic(header, verifier)?;
+                window.accept(cred.sequence);
+                Ok(if destroy {
+                    Ok(Vec::new())
+                } else {
+                    unprotect(ctx, cred.service, cred.sequence, payload)
+                })
+            }) else {
+                return Ok(auth_error(xid, 13));
+            };
+            drop(window);
+            let (status, body) = match plain {
+                Ok(body) => self.process(program, version, procedure, &body)?,
+                Err(_) => (4, Vec::new()),
+            };
+            let reply = channel.callback(&cred, |ctx| {
+                let mut e = Encoder::new();
+                for n in [xid, 1, 0, RPCSEC_GSS] {
+                    e.write_u32(n);
+                }
+                e.write_opaque(&ctx.get_mic(&cred.sequence.to_be_bytes())?, 400)?;
+                e.write_u32(status);
+                if status == 0 {
+                    e.write_fixed_opaque(&protect(ctx, cred.service, cred.sequence, &body)?);
+                } else {
+                    e.write_fixed_opaque(&body);
+                }
+                Ok(e.into_bytes())
+            })?;
+            if destroy && let gss::Channel::Direct(inner) = channel {
+                inner
+                    .lock()
+                    .map_err(|_| Error::Protocol("callback GSS lock failed".into()))?
+                    .destroy();
+                *self
+                    .window
+                    .lock()
+                    .map_err(|_| Error::Protocol("callback replay window unavailable".into()))? =
+                    SequenceWindow::default();
+            }
+            return Ok(reply);
+        }
         // The caller advertises AUTH_SYS/AUTH_NONE for this callback channel.
         if !matches!(flavor, 0 | 1) || (flavor == 0 && !credentials.is_empty()) {
             return Ok(auth_error(xid, 1)); // AUTH_BADCRED
@@ -171,29 +362,35 @@ impl CallbackDispatcher {
                 return Ok(auth_error(xid, 1));
             }
         }
+        let (status, body) = self.process(program, version, procedure, payload)?;
+        Ok(rpc_reply(xid, status, &body))
+    }
+
+    fn process(
+        &self,
+        program: u32,
+        version: u32,
+        procedure: u32,
+        payload: &[u8],
+    ) -> Result<(u32, Vec<u8>)> {
         if program != self.program {
-            return Ok(rpc_reply(xid, 1, &[]));
+            return Ok((1, Vec::new()));
         }
         if version != 1 {
             let mut e = Encoder::new();
             e.write_u32(1);
             e.write_u32(1);
-            return Ok(rpc_reply(xid, 2, e.as_slice()));
+            return Ok((2, e.into_bytes()));
         }
         match procedure {
-            0 => {
-                d.finish()?;
-                Ok(rpc_reply(xid, 0, &[]))
-            }
-            1 => {
-                let payload = &record[d.position()..];
-                match self.compound(payload) {
-                    Ok(reply) => Ok(rpc_reply(xid, 0, &reply)),
-                    Err(Error::Xdr(_) | Error::Protocol(_)) => Ok(rpc_reply(xid, 4, &[])),
-                    Err(err) => Err(err),
-                }
-            }
-            _ => Ok(rpc_reply(xid, 3, &[])),
+            0 if payload.is_empty() => Ok((0, Vec::new())),
+            0 => Ok((4, Vec::new())),
+            1 => match self.compound(payload) {
+                Ok(reply) => Ok((0, reply)),
+                Err(Error::Xdr(_) | Error::Protocol(_)) => Ok((4, Vec::new())),
+                Err(err) => Err(err),
+            },
+            _ => Ok((3, Vec::new())),
         }
     }
 
@@ -330,6 +527,10 @@ impl CallbackDispatcher {
                         Status::Ok
                     }
                     14 if minor > 0 => self.handler.notify_device(&notifications(&mut d)?),
+                    15 if minor == 2 => {
+                        let (handle, stateid, result) = decode_offload(&mut d)?;
+                        self.handler.offload(&handle, stateid, result)
+                    }
                     _ => Status::OpIllegal,
                 };
             }
@@ -437,6 +638,9 @@ fn validate_operations(bytes: &[u8], count: u32, minor: u32) -> Result<()> {
             14 if minor > 0 => {
                 notifications(&mut d)?;
             }
+            15 if minor == 2 => {
+                decode_offload(&mut d)?;
+            }
             // Unknown operations have no known argument layout. Execution will
             // stop at this operation with OP_ILLEGAL.
             _ => return Ok(()),
@@ -444,6 +648,31 @@ fn validate_operations(bytes: &[u8], count: u32, minor: u32) -> Result<()> {
     }
     d.finish()?;
     Ok(())
+}
+
+fn decode_offload(d: &mut Decoder<'_>) -> Result<(FileHandle, StateId, OffloadStatusResult)> {
+    let handle = FileHandle::decode(d)?;
+    let stateid = StateId::decode(d)?;
+    let status = Status::from_u32(d.read_u32()?);
+    let count = if status == Status::Ok {
+        let result = WriteResponse::decode(d)?;
+        if result.callback_id.is_some() {
+            return Err(Error::Protocol(
+                "CB_OFFLOAD must not include another callback stateid".into(),
+            ));
+        }
+        result.count
+    } else {
+        d.read_u64()?
+    };
+    Ok((
+        handle,
+        stateid,
+        OffloadStatusResult {
+            count,
+            complete: Some(status),
+        },
+    ))
 }
 
 fn notifications(d: &mut Decoder<'_>) -> Result<Vec<(Bitmap, Vec<u8>)>> {

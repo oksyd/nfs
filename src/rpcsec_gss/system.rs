@@ -1,12 +1,12 @@
 //! Dynamically loaded RFC 2744 GSS C bindings. No native library is linked.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{GssContext, GssProvider, GssStep, protocol};
+use super::{GssAcceptor, GssAcceptorContext, GssContext, GssProvider, GssStep, protocol};
 use crate::Result;
 
 type Handle = *mut c_void;
@@ -91,6 +91,58 @@ type Unwrap = unsafe extern "system" fn(
 type DisplayStatus =
     unsafe extern "system" fn(*mut u32, u32, c_int, *const Oid, *mut u32, *mut Buffer) -> u32;
 
+#[repr(C)]
+struct OidSet {
+    count: usize,
+    elements: *mut Oid,
+}
+#[repr(C)]
+struct KeyValue {
+    key: *const c_char,
+    value: *const c_char,
+}
+#[repr(C)]
+struct KeyValues {
+    count: u32,
+    elements: *mut KeyValue,
+}
+type Acquire = unsafe extern "system" fn(
+    *mut u32,
+    Handle,
+    u32,
+    *const OidSet,
+    c_int,
+    *mut Handle,
+    *mut *mut OidSet,
+    *mut u32,
+) -> u32;
+type AcquireFrom = unsafe extern "system" fn(
+    *mut u32,
+    Handle,
+    u32,
+    *const OidSet,
+    c_int,
+    *const KeyValues,
+    *mut Handle,
+    *mut *mut OidSet,
+    *mut u32,
+) -> u32;
+type ReleaseCred = unsafe extern "system" fn(*mut u32, *mut Handle) -> u32;
+type Accept = unsafe extern "system" fn(
+    *mut u32,
+    *mut Handle,
+    Handle,
+    *const Buffer,
+    Handle,
+    *mut Handle,
+    *mut *mut Oid,
+    *mut Buffer,
+    *mut u32,
+    *mut u32,
+    *mut Handle,
+) -> u32;
+type DisplayName = unsafe extern "system" fn(*mut u32, Handle, *mut Buffer, *mut *mut Oid) -> u32;
+
 struct Api {
     // The library must remain loaded for every function pointer and context.
     _library: libloading::Library,
@@ -104,6 +156,11 @@ struct Api {
     wrap: Wrap,
     unwrap: Unwrap,
     display_status: DisplayStatus,
+    acquire: Acquire,
+    acquire_from: Option<AcquireFrom>,
+    release_cred: ReleaseCred,
+    accept: Accept,
+    display_name: DisplayName,
 }
 
 impl fmt::Debug for Api {
@@ -121,7 +178,7 @@ impl Api {
         #[cfg(not(any(target_os = "macos", windows)))]
         const LIBRARIES: &[&str] = &["libgssapi_krb5.so.2", "libgssapi.so.3", "libgssapi.so"];
         let mut last = String::new();
-        for path in LIBRARIES {
+        for &path in LIBRARIES {
             // SAFETY: These are the platform's standard GSS libraries. Symbols
             // below are checked at load time and have RFC 2744 C signatures.
             let library = match unsafe { libloading::Library::new(path) } {
@@ -153,6 +210,14 @@ impl Api {
                     wrap: symbol!("gss_wrap", Wrap),
                     unwrap: symbol!("gss_unwrap", Unwrap),
                     display_status: symbol!("gss_display_status", DisplayStatus),
+                    acquire: symbol!("gss_acquire_cred", Acquire),
+                    acquire_from: library
+                        .get::<AcquireFrom>(b"gss_acquire_cred_from\0")
+                        .ok()
+                        .map(|symbol| *symbol),
+                    release_cred: symbol!("gss_release_cred", ReleaseCred),
+                    accept: symbol!("gss_accept_sec_context", Accept),
+                    display_name: symbol!("gss_display_name", DisplayName),
                     _library: library,
                 });
             }
@@ -273,6 +338,272 @@ fn service_for_server(service_name: &str, host: &str) -> Result<String> {
         .split_once('@')
         .ok_or_else(|| protocol("invalid Kerberos host-based service name"))?;
     Ok(format!("{service}@{host}"))
+}
+
+const KERBEROS_OID: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2];
+
+#[derive(Debug)]
+pub(super) struct SystemAcceptor {
+    credentials: Arc<AcceptorCredentials>,
+}
+
+struct AcceptorCredentials {
+    api: Arc<Api>,
+    handle: Handle,
+}
+impl fmt::Debug for AcceptorCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KerberosAcceptorCredentials")
+    }
+}
+// SAFETY: GSS acceptor credentials are immutable during concurrent acceptance.
+// Every security context is separately owned and exclusively accessed.
+unsafe impl Send for AcceptorCredentials {}
+unsafe impl Sync for AcceptorCredentials {}
+impl Drop for AcceptorCredentials {
+    fn drop(&mut self) {
+        // SAFETY: This is the final credential owner; the API remains loaded.
+        unsafe {
+            (self.api.release_cred)(&mut 0, &mut self.handle);
+        }
+    }
+}
+
+impl SystemAcceptor {
+    pub(super) fn new(service_name: String, keytab: Option<&std::path::Path>) -> Result<Self> {
+        let provider = SystemProvider::new(service_name)?;
+        let api = provider.api;
+        let name = Buffer::input(provider.service_name.as_bytes());
+        let name_type = Oid::new(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 1, 4]);
+        let mut target = ptr::null_mut();
+        let mut minor = 0;
+        // SAFETY: Valid RFC 2744 input and output buffers.
+        let major = unsafe { (api.import_name)(&mut minor, &name, &name_type, &mut target) };
+        if major != 0 {
+            return Err(api.status("gss_import_name", major, minor));
+        }
+        let acquire = || -> Result<Handle> {
+            let mut mechanism = Oid::new(KERBEROS_OID);
+            let mechanisms = OidSet {
+                count: 1,
+                elements: &mut mechanism,
+            };
+            let mut handle = ptr::null_mut();
+            let mut minor = 0;
+            let major = if let Some(path) = keytab {
+                let acquire_from = api.acquire_from.ok_or_else(|| {
+                    protocol("system GSS library lacks explicit keytab credential stores")
+                })?;
+                #[cfg(unix)]
+                let bytes = {
+                    use std::os::unix::ffi::OsStrExt;
+                    path.as_os_str().as_bytes()
+                };
+                #[cfg(not(unix))]
+                let bytes = path
+                    .to_str()
+                    .ok_or_else(|| protocol("keytab path is not UTF-8"))?
+                    .as_bytes();
+                let path = CString::new(bytes).map_err(|_| protocol("keytab path contains NUL"))?;
+                let mut item = KeyValue {
+                    key: c"keytab".as_ptr(),
+                    value: path.as_ptr(),
+                };
+                let store = KeyValues {
+                    count: 1,
+                    elements: &mut item,
+                };
+                // SAFETY: Credential store strings live for the entire call;
+                // usage 2 is GSS_C_ACCEPT. No process-global keytab is changed.
+                unsafe {
+                    acquire_from(
+                        &mut minor,
+                        target,
+                        0,
+                        &mechanisms,
+                        2,
+                        &store,
+                        &mut handle,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                }
+            } else {
+                // SAFETY: Same RFC 2744 acquisition with the default keytab.
+                unsafe {
+                    (api.acquire)(
+                        &mut minor,
+                        target,
+                        0,
+                        &mechanisms,
+                        2,
+                        &mut handle,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                }
+            };
+            if major != 0 {
+                if !handle.is_null() {
+                    // SAFETY: Dispose any partial acquisition result.
+                    unsafe {
+                        (api.release_cred)(&mut 0, &mut handle);
+                    }
+                }
+                Err(api.status("gss_acquire_cred", major, minor))
+            } else {
+                Ok(handle)
+            }
+        };
+        let result = acquire();
+        // SAFETY: Imported name is no longer needed after acquisition.
+        unsafe {
+            (api.release_name)(&mut 0, &mut target);
+        }
+        Ok(Self {
+            credentials: Arc::new(AcceptorCredentials {
+                api,
+                handle: result?,
+            }),
+        })
+    }
+}
+
+impl GssAcceptor for SystemAcceptor {
+    fn create(&self) -> Result<Box<dyn GssAcceptorContext>> {
+        Ok(Box::new(SystemAcceptorContext {
+            crypto: SystemContext {
+                api: self.credentials.api.clone(),
+                target: ptr::null_mut(),
+                context: ptr::null_mut(),
+                flags: 0,
+                refresh_after: None,
+            },
+            credentials: self.credentials.clone(),
+            principal: None,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct SystemAcceptorContext {
+    crypto: SystemContext,
+    credentials: Arc<AcceptorCredentials>,
+    principal: Option<String>,
+}
+impl GssAcceptorContext for SystemAcceptorContext {
+    fn principal(&self) -> Option<&str> {
+        self.principal.as_deref()
+    }
+
+    fn mechanism_oid(&self) -> Option<&[u8]> {
+        // The final accept step rejects any mechanism other than Kerberos V5.
+        self.principal.as_ref().map(|_| KERBEROS_OID)
+    }
+}
+impl GssContext for SystemAcceptorContext {
+    fn needs_refresh(&self) -> bool {
+        self.crypto.needs_refresh()
+    }
+    fn step(&mut self, token: Option<&[u8]>) -> Result<GssStep> {
+        if self.principal.is_some() {
+            return Err(protocol("GSS context is already established"));
+        }
+        let input = Buffer::input(token.unwrap_or_default());
+        let mut output = Buffer::empty();
+        let mut source = ptr::null_mut();
+        let mut mechanism: *mut Oid = ptr::null_mut();
+        let mut minor = 0;
+        let mut lifetime = 0;
+        let api = &self.crypto.api;
+        // SAFETY: Context is exclusively owned; all outputs are live. No channel
+        // binding is defined by RPCSEC_GSS v1 and delegation is not requested.
+        let major = unsafe {
+            (api.accept)(
+                &mut minor,
+                &mut self.crypto.context,
+                self.credentials.handle,
+                &input,
+                ptr::null_mut(),
+                &mut source,
+                &mut mechanism,
+                &mut output,
+                &mut self.crypto.flags,
+                &mut lifetime,
+                ptr::null_mut(),
+            )
+        };
+        let token = api.take_buffer(&mut output);
+        let result = (|| {
+            if major != 0 && major != 1 {
+                return Err(api.status("gss_accept_sec_context", major, minor));
+            }
+            if major == 0 {
+                // SAFETY: GSS supplies a static mechanism OID on success.
+                let kerberos = unsafe {
+                    !mechanism.is_null()
+                        && (*mechanism).length as usize == KERBEROS_OID.len()
+                        && !(*mechanism).elements.is_null()
+                        && std::slice::from_raw_parts(
+                            (*mechanism).elements.cast::<u8>(),
+                            KERBEROS_OID.len(),
+                        ) == KERBEROS_OID
+                };
+                if !kerberos
+                    || source.is_null()
+                    || self.crypto.flags & (2 | 32) != 2 | 32
+                    || self.crypto.flags & (4 | 8 | 64) != 0
+                {
+                    return Err(protocol(
+                        "Kerberos context lacks the RPCSEC_GSS authentication properties",
+                    ));
+                }
+                let mut displayed = Buffer::empty();
+                let mut minor = 0;
+                // SAFETY: Source name belongs to the successful GSS context.
+                let status = unsafe {
+                    (api.display_name)(&mut minor, source, &mut displayed, ptr::null_mut())
+                };
+                let bytes = api.take_buffer(&mut displayed);
+                if status != 0 {
+                    return Err(api.status("gss_display_name", status, minor));
+                }
+                let principal = String::from_utf8(bytes)
+                    .map_err(|_| protocol("Kerberos principal is not UTF-8"))?;
+                if principal.is_empty() {
+                    return Err(protocol("empty Kerberos principal"));
+                }
+                self.principal = Some(principal);
+                if lifetime != u32::MAX {
+                    self.crypto.refresh_after =
+                        Instant::now().checked_add(Duration::from_secs(u64::from(lifetime)));
+                }
+            }
+            Ok(GssStep {
+                token,
+                complete: major == 0,
+            })
+        })();
+        if !source.is_null() {
+            // SAFETY: Release the name returned by gss_accept_sec_context.
+            unsafe {
+                (api.release_name)(&mut 0, &mut source);
+            }
+        }
+        result
+    }
+    fn get_mic(&mut self, message: &[u8]) -> Result<Vec<u8>> {
+        self.crypto.get_mic(message)
+    }
+    fn verify_mic(&mut self, message: &[u8], mic: &[u8]) -> Result<()> {
+        self.crypto.verify_mic(message, mic)
+    }
+    fn wrap(&mut self, message: &[u8]) -> Result<Vec<u8>> {
+        self.crypto.wrap(message)
+    }
+    fn unwrap(&mut self, token: &[u8]) -> Result<Vec<u8>> {
+        self.crypto.unwrap(token)
+    }
 }
 
 struct SystemContext {
@@ -457,6 +788,36 @@ impl Drop for SystemContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the disposable docker Kerberos realm"]
+    fn system_acceptor_authenticates_principal_and_protects_both_directions() {
+        let provider = SystemProvider::new("nfs@nfs-kerberos.test".into()).unwrap();
+        let acceptor = SystemAcceptor::new(
+            "nfs@nfs-kerberos.test".into(),
+            Some(std::path::Path::new("/etc/krb5.keytab")),
+        )
+        .unwrap();
+        let mut client = provider.create().unwrap();
+        let mut server = acceptor.create().unwrap();
+        let initial = client.step(None).unwrap();
+        let accepted = server.step(Some(&initial.token)).unwrap();
+        assert!(accepted.complete);
+        assert!(client.step(Some(&accepted.token)).unwrap().complete);
+        assert_eq!(server.principal(), Some("root@NFS.TEST"));
+        let mic = client.get_mic(b"client message").unwrap();
+        server.verify_mic(b"client message", &mic).unwrap();
+        assert!(server.verify_mic(b"tampered message", &mic).is_err());
+        let encrypted = client.wrap(b"confidential request").unwrap();
+        assert_eq!(server.unwrap(&encrypted).unwrap(), b"confidential request");
+        let mic = server.get_mic(b"server message").unwrap();
+        client.verify_mic(b"server message", &mic).unwrap();
+        let encrypted = server.wrap(b"confidential response").unwrap();
+        assert_eq!(client.unwrap(&encrypted).unwrap(), b"confidential response");
+        let mut tampered = encrypted;
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(client.unwrap(&tampered).is_err());
+    }
 
     #[test]
     fn selects_data_server_host_without_reusing_metadata_principal() {

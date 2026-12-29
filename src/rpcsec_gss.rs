@@ -4,6 +4,25 @@
 //! or enable `kerberos` to use the system MIT/Heimdal GSS implementation and its
 //! credential cache. The latter loads a shared library at runtime; it introduces
 //! no native link dependency. A fully static executable needs a custom provider.
+//!
+//! # Kerberos client
+//!
+//! Enable `kerberos` and `blocking` and obtain a ticket before connecting.
+//! [`GssService::Privacy`] requests authentication, integrity and encryption.
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "kerberos", feature = "blocking"))]
+//! # {
+//! use nfs::rpcsec_gss::{GssConfig, GssService};
+//!
+//! let auth = GssConfig::kerberos("nfs@files.example.com", GssService::Privacy)?;
+//! let client = nfs::v4::blocking::Client::builder("files.example.com")
+//!     .gss_auth(auth)
+//!     .connect()?;
+//! client.shutdown()?;
+//! # }
+//! # Ok::<(), nfs::Error>(())
+//! ```
 
 #![cfg_attr(not(any(feature = "blocking", feature = "tokio")), allow(dead_code))]
 
@@ -14,8 +33,12 @@ use crate::error::{Error, Result};
 use crate::rpc::{self, Auth};
 use crate::xdr::{Decoder, Encode, Encoder};
 
+mod reverse;
+#[cfg(feature = "ssv")]
+pub(crate) mod ssv;
 #[cfg(feature = "kerberos")]
 mod system;
+pub(crate) use reverse::*;
 #[cfg(test)]
 mod tests;
 
@@ -60,20 +83,47 @@ pub trait GssContext: Send + fmt::Debug {
         false
     }
     /// Advances context establishment, starting with `None`.
+    ///
+    /// # Errors
+    ///
+    /// Return an error for invalid tokens, expired credentials or missing protection
+    /// guarantees. Abandon the context on failure.
     fn step(&mut self, token: Option<&[u8]>) -> Result<GssStep>;
     /// Produces a GSS MIC token for the exact supplied bytes.
+    ///
+    /// # Errors
+    ///
+    /// Return an error if the context cannot produce a signature for this message.
     fn get_mic(&mut self, message: &[u8]) -> Result<Vec<u8>>;
     /// Verifies a GSS MIC token, rejecting altered messages and invalid tokens.
+    ///
+    /// # Errors
+    ///
+    /// Return an error for an invalid token, altered message or expired context.
     fn verify_mic(&mut self, message: &[u8], mic: &[u8]) -> Result<()>;
     /// Encrypts and authenticates a message using `GSS_Wrap`.
+    ///
+    /// # Errors
+    ///
+    /// Return an error if the provider cannot guarantee both confidentiality and
+    /// integrity.
     fn wrap(&mut self, message: &[u8]) -> Result<Vec<u8>>;
     /// Authenticates and decrypts a `GSS_Wrap` token, requiring confidentiality.
+    ///
+    /// # Errors
+    ///
+    /// Reject failed authentication and tokens that do not provide confidentiality.
     fn unwrap(&mut self, token: &[u8]) -> Result<Vec<u8>>;
 }
 
 /// Creates independent client contexts, including on reconnect and lease renewal.
 pub trait GssProvider: Send + Sync + fmt::Debug {
     /// Creates a new context for this provider's service principal and credentials.
+    ///
+    /// # Errors
+    ///
+    /// Return an error if the provider cannot initialize an independent context with
+    /// the requested credentials.
     fn create(&self) -> Result<Box<dyn GssContext>>;
 
     /// Selects credentials and a service principal for a different server.
@@ -81,11 +131,64 @@ pub trait GssProvider: Send + Sync + fmt::Debug {
     /// pNFS uses this when opening data-server connections. The default rejects
     /// redirection so a metadata-server principal is never silently reused.
     /// Providers using a shared cluster principal must opt in explicitly here.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the provider cannot select an identity for the target host. The
+    /// default provider method rejects redirection.
     fn for_server(&self, _host: &str) -> Result<Arc<dyn GssProvider>> {
         Err(protocol(
             "GSS provider does not support selecting a data-server principal",
         ))
     }
+}
+
+/// An accepting GSS context. The principal is available only after a successful
+/// context establishment step and must identify the authenticated initiator.
+pub trait GssAcceptorContext: GssContext {
+    /// Returns the authenticated initiator name after negotiation, or `None` while the identity
+    /// is unknown. Servers use this name for local credential mapping.
+    fn principal(&self) -> Option<&str>;
+
+    /// Returns the negotiated GSS mechanism OID after authentication, as
+    /// DER value octets without the tag and length. A provider must identify
+    /// the actual mechanism used, even if it offers several mechanisms.
+    /// The default disables NFSv4.1 `SP4_MACH_CRED` for this context.
+    fn mechanism_oid(&self) -> Option<&[u8]> {
+        None
+    }
+}
+
+/// Creates independent server-side GSS contexts for incoming initiators.
+pub trait GssAcceptor: Send + Sync + fmt::Debug {
+    /// Creates a fresh context for one initiator.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if credentials or provider resources are unavailable. Keep the context
+    /// isolated from other negotiations.
+    fn create(&self) -> Result<Box<dyn GssAcceptorContext>>;
+}
+
+/// Acquires system Kerberos acceptor credentials for a host-based service.
+///
+/// `keytab` selects a credential store without changing process environment or
+/// global Kerberos state. The default system keytab is used when it is absent.
+///
+/// # Errors
+///
+/// Fails if the service name is invalid, the GSS library cannot be loaded or
+/// credentials cannot be acquired. Explicit keytabs require GSS credential store
+/// support.
+#[cfg(feature = "kerberos")]
+pub fn kerberos_acceptor(
+    service_name: impl Into<String>,
+    keytab: Option<&std::path::Path>,
+) -> Result<Arc<dyn GssAcceptor>> {
+    Ok(Arc::new(system::SystemAcceptor::new(
+        service_name.into(),
+        keytab,
+    )?))
 }
 
 /// Cloneable authentication configuration. Clones retain the provider, not a live context.
@@ -114,6 +217,11 @@ impl GssConfig {
     ///
     /// Requires a system GSS shared library at runtime and existing credentials
     /// (typically obtained with `kinit`). No password is stored in this config.
+    ///
+    /// # Errors
+    ///
+    /// Fails for malformed service names or unavailable GSS libraries. Ticket and peer
+    /// verification errors can surface later during context establishment.
     #[cfg(feature = "kerberos")]
     pub fn kerberos(service_name: impl Into<String>, service: GssService) -> Result<Self> {
         let provider = system::SystemProvider::new(service_name.into())?;
@@ -127,6 +235,11 @@ impl GssConfig {
 
     /// Selects the same protection level for another server, for example a pNFS
     /// data server. The provider must explicitly support selecting its identity.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the provider cannot select an identity for the target host. The
+    /// default provider method rejects redirection.
     pub fn for_server(&self, host: &str) -> Result<Self> {
         Ok(Self::new(self.provider.for_server(host)?, self.service))
     }
@@ -152,6 +265,8 @@ impl GssNegotiation {
                 handle: Vec::new(),
                 service: config.service,
                 sequence: 0,
+                #[cfg(feature = "ssv")]
+                ssv_sequence: None,
                 program,
                 version,
             },
@@ -240,11 +355,18 @@ pub(crate) struct GssSession {
     handle: Vec<u8>,
     service: GssService,
     sequence: u32,
+    #[cfg(feature = "ssv")]
+    ssv_sequence: Option<Arc<std::sync::atomic::AtomicU32>>,
     program: u32,
     version: u32,
 }
 
 impl GssSession {
+    #[cfg(all(test, feature = "server", feature = "kerberos", target_os = "linux"))]
+    pub(crate) fn callback_test_context(&mut self) -> (&[u8], &mut dyn GssContext) {
+        (&self.handle, self.context.as_mut())
+    }
+
     pub(crate) fn matches(&self, program: u32, version: u32) -> bool {
         self.program == program
             && self.version == version
@@ -279,6 +401,16 @@ impl GssSession {
             ));
         }
         self.sequence += 1;
+        #[cfg(feature = "ssv")]
+        if let Some(next) = &self.ssv_sequence {
+            use std::sync::atomic::Ordering;
+            self.sequence = next
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < MAX_SEQ - 1).then_some(n + 1)
+                })
+                .map_err(|_| protocol("SSV RPC sequence exhausted"))?
+                + 1;
+        }
         let mut encoder = header(xid, self.program, self.version, procedure);
         credential(
             &mut encoder,
@@ -361,7 +493,7 @@ impl GssSession {
     }
 }
 
-fn header(xid: u32, program: u32, version: u32, procedure: u32) -> Encoder {
+pub(crate) fn header(xid: u32, program: u32, version: u32, procedure: u32) -> Encoder {
     let mut encoder = Encoder::new();
     for value in [xid, 0, 2, program, version, procedure] {
         encoder.write_u32(value);
@@ -369,7 +501,7 @@ fn header(xid: u32, program: u32, version: u32, procedure: u32) -> Encoder {
     encoder
 }
 
-fn credential(
+pub(crate) fn credential(
     encoder: &mut Encoder,
     control: u32,
     sequence: u32,
@@ -386,7 +518,7 @@ fn credential(
     Ok(())
 }
 
-fn reply_verifier(xid: u32, reply: &[u8]) -> Result<Option<(u32, Vec<u8>)>> {
+pub(crate) fn reply_verifier(xid: u32, reply: &[u8]) -> Result<Option<(u32, Vec<u8>)>> {
     let mut decoder = Decoder::new(reply);
     let actual = decoder.read_u32()?;
     if xid != actual {

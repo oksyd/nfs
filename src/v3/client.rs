@@ -23,6 +23,23 @@ pub struct RemoteTarget {
 
 impl RemoteTarget {
     /// Parses a target string such as `127.0.0.1:/export`.
+    ///
+    /// Parsing is local. It does not resolve the host or check export access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidTarget`] for an empty host, malformed brackets,
+    /// missing separator or a path that does not start with `/`.
+    ///
+    /// ```
+    /// use nfs::v3::RemoteTarget;
+    ///
+    /// let target = RemoteTarget::parse("[::1]:/shared")?;
+    /// assert_eq!(target.host, "::1");
+    /// assert_eq!(target.export, "/shared");
+    /// assert!(RemoteTarget::parse("files.example.com:relative").is_err());
+    /// # Ok::<(), nfs::Error>(())
+    /// ```
     pub fn parse(target: &str) -> Result<Self> {
         let (host, export) = if let Some(rest) = target.strip_prefix('[') {
             let (host, rest) = rest
@@ -74,7 +91,7 @@ pub(crate) fn validate_port(name: &'static str, port: u16) -> Result<()> {
 /// Directory entry returned by NFSv3 directory reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
-    /// Entry name.
+    /// Entry name. Use [`crate::path::to_bytes`] to recover raw bytes.
     pub name: String,
     /// Server-provided file identifier.
     pub fileid: u64,
@@ -129,7 +146,7 @@ pub(crate) fn normalize_path(path: &str) -> Result<Vec<&str>> {
         match component {
             "" | "." => {}
             ".." => return Err(Error::InvalidPath(path.to_owned())),
-            name if name.len() > MAX_NAME_BYTES => {
+            name if crate::path::name_bytes(name)?.len() > MAX_NAME_BYTES => {
                 return Err(Error::NameTooLong {
                     name: name.to_owned(),
                     max: MAX_NAME_BYTES,

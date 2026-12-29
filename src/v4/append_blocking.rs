@@ -8,6 +8,22 @@ impl Client {
     /// The existing file is opened once, its size is read under the lock, and
     /// WRITE uses the lock stateid. Errors can leave a partially appended record.
     /// Lock contention is bounded by the configured retry policy.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file does not exist or the lock cannot be obtained within the
+    /// retry budget. A write or unlock failure may leave appended bytes visible.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn example(client: &mut nfs::v4::blocking::Client) -> nfs::Result<()> {
+    /// let record = b"completed\n";
+    /// let written = client.append_locked("/export/events.log", record)?;
+    /// assert_eq!(written, record.len() as u64);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn append_locked(&mut self, path: &str, data: &[u8]) -> Result<u64> {
         self.append_from_reader_locked(path, &mut std::io::Cursor::new(data))
     }
@@ -17,6 +33,11 @@ impl Client {
     /// Uses an isolated client identity so cleanup cannot affect this client's
     /// existing locks. The reader can block; its lock lease is renewed by an
     /// independent connection. Partial writes are not rolled back on failure.
+    ///
+    /// # Errors
+    ///
+    /// Reader, lock, write and cleanup failures propagate. Inspect the file before
+    /// retrying because an error can follow a successful write.
     pub fn append_from_reader_locked<R: Read + ?Sized>(
         &mut self,
         path: &str,

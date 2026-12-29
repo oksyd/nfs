@@ -29,6 +29,73 @@ fn encodes_compound_with_v42_minor_version() {
 }
 
 #[test]
+fn decodes_linux_discovery_replies_without_confusing_sequence_flags_with_errors() {
+    // Unmodified COMPOUND bodies captured from Linux nfsd, with AUTH_SYS and
+    // /NFS exported as secure,no_root_squash, without an explicit fsid=0.
+    // Low source port: success. High source port: GETATTR returns NFS4ERR_PERM.
+    // Both replies have nonzero XDR tag padding and SEQUENCE status_flags=1.
+    // Keep literal server bytes: generating them with our encoder would not
+    // independently check the result offsets and error decoding.
+    const OK_REPLY: &[u8] = &[
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x6e, 0x66, 0x73, 0x2d, 0x72, 0x73, 0x2d,
+        0x76, 0x34, 0x73, 0x73, 0x69, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x35, 0x00, 0x00,
+        0x00, 0x00, 0x5d, 0x81, 0xba, 0x6a, 0xee, 0xf8, 0xb7, 0xfc, 0x20, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x00, 0x00, 0x03, 0xfd, 0xff, 0xbf, 0xff, 0x40, 0xfd, 0xbe, 0x3e, 0x00, 0x76, 0x28, 0x03,
+    ];
+    const PERM_REPLY: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x09, 0x6e, 0x66, 0x73, 0x2d, 0x72, 0x73, 0x2d,
+        0x76, 0x34, 0x73, 0x73, 0x69, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x35, 0x00, 0x00,
+        0x00, 0x00, 0x5d, 0x81, 0xba, 0x6a, 0xef, 0xf8, 0xb7, 0xfc, 0x21, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00,
+        0x00, 0x01,
+    ];
+    for (wire, expected_status) in [(OK_REPLY, Status::Ok), (PERM_REPLY, Status::Perm)] {
+        let mut decoder = Decoder::new(wire);
+        let response = CompoundResponse::decode(&mut decoder).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(response.tag, "nfs-rs-v4");
+        assert_eq!(response.status, expected_status);
+        assert_eq!(response.results.len(), 4);
+        assert!(matches!(
+            &response.results[0],
+            OperationResult::Sequence { status: Status::Ok, result: Some(result) }
+                if result.sequence_id == 2 && result.slot_id == 0 && result.status_flags == 1
+        ));
+        for (index, expected_op) in [(1, OpCode::PutRootFh), (2, OpCode::Lookup)] {
+            assert_eq!(response.results[index].op_code(), expected_op);
+            assert_eq!(response.results[index].status(), Status::Ok);
+        }
+        if expected_status.is_ok() {
+            response.ensure_ok().unwrap();
+            let OperationResult::GetAttr {
+                attrs: Some(attrs), ..
+            } = &response.results[3]
+            else {
+                panic!("missing supported attributes");
+            };
+            let supported = attrs.parse_supported_attrs().unwrap();
+            assert!(supported.contains(FATTR4_SUPPORTED_ATTRS));
+            assert!(supported.contains(FATTR4_MAXREAD));
+            assert!(supported.contains(FATTR4_MAXWRITE));
+        } else {
+            assert!(matches!(
+                response.ensure_ok(),
+                Err(Error::NfsV4 {
+                    operation: "GETATTR",
+                    status: Status::Perm
+                })
+            ));
+        }
+    }
+}
+
+#[test]
 fn decodes_getfh_compound_response() {
     let wire = vec![
         0, 0, 0, 0, // compound status
@@ -51,6 +118,49 @@ fn decodes_getfh_compound_response() {
             ..
         } if handle.as_bytes() == [1, 2, 3]
     ));
+}
+
+#[test]
+fn decodes_ssv_negotiated_parameters_and_handles() {
+    let mut wire = Encoder::new();
+    wire.write_u32(42);
+    wire.write_u32(0);
+    wire.write_u64(7);
+    wire.write_u32(1);
+    wire.write_u32(0);
+    wire.write_u32(2);
+    let ops = StateProtectOps::machine_credentials();
+    ops.encode(&mut wire).unwrap();
+    wire.write_u32(1);
+    wire.write_u32(0);
+    wire.write_u32(32);
+    wire.write_u32(8);
+    wire.write_u32(1);
+    wire.write_opaque(b"handle", 1024).unwrap();
+    wire.write_u64(0);
+    wire.write_opaque(b"server", 1024).unwrap();
+    wire.write_opaque(b"scope", 1024).unwrap();
+    wire.write_u32(0);
+    let mut decoder = Decoder::new(wire.as_slice());
+    let OperationResult::ExchangeId {
+        result: Some(result),
+        ..
+    } = OperationResult::decode(&mut decoder).unwrap()
+    else {
+        panic!("missing EXCHANGE_ID result");
+    };
+    decoder.finish().unwrap();
+    assert_eq!(
+        result.state_protection,
+        StateProtection::SecretStateVerifier(SsvInfo {
+            ops,
+            hash_algorithm: 1,
+            encryption_algorithm: 0,
+            length: 32,
+            window: 8,
+            handles: vec![b"handle".to_vec()],
+        })
+    );
 }
 
 #[test]
@@ -1505,13 +1615,14 @@ fn decodes_link_result() {
 }
 
 #[test]
-fn decodes_failed_setattr_without_success_bitmap() {
+fn decodes_failed_setattr_with_mandatory_attrsset_bitmap() {
     let mut wire = Encoder::new();
     wire.write_u32(Status::AttrNotSupp.as_u32());
     wire.write_string("t", 1024).unwrap();
     wire.write_u32(1); // result count
     wire.write_u32(OpCode::SetAttr.as_u32());
     wire.write_u32(Status::AttrNotSupp.as_u32());
+    wire.write_u32(0); // attrsset is present even on failure
 
     let bytes = wire.into_bytes();
     let mut decoder = Decoder::new(&bytes);

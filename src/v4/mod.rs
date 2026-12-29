@@ -1,13 +1,64 @@
 //! NFSv4 client support.
 //!
-//! NFSv4 is session-based and uses the server's v4 pseudo-filesystem rather
-//! than the NFSv3 MOUNT service. Paths passed to this module are absolute paths
-//! in that pseudo-filesystem, for example `/export/file.txt`.
-//! The high-level clients negotiate NFSv4.2 and fall back to NFSv4.1 when the
-//! server does not accept the newer minor version.
+//! Paths start at the server's NFSv4 root, for example `/export/file.txt`.
+//! Clients negotiate NFSv4.2 and can fall back to v4.1 and
+//! v4.0. Versions 4.1 and 4.2 use sessions. Version 4.0 uses client IDs and
+//! owner sequence numbers.
 //!
-//! Use [`blocking::Client`] with the default `blocking` feature, or
-//! [`tokio::Client`] with the `tokio` feature.
+//! Use `blocking::Client` with the default `blocking` feature or
+//! `tokio::Client` with the `tokio` feature.
+//!
+//! # Finding the export
+//!
+//! Pass a host to the builder. If the server restricts attribute queries at
+//! `/`, set `initial_path("/export")` to discover limits inside the export.
+//! File operations still take the complete path, including `/export`.
+//!
+//! # Locks and leases
+//!
+//! Enable `automatic_lease_renewal(true)` on the builder when holding locks
+//! while idle. After recovery, check [`ByteRangeLock::is_lost`] before relying
+//! on a lock. Pass the token to `unlock` even if the lock was lost.
+//! Call `shutdown` when finished to stop renewal and release session resources.
+//!
+//! # Protecting session state
+//!
+//! With a machine principal and RPCSEC_GSS integrity or privacy, enable
+//! `machine_credentials(true)` for NFSv4.1 or v4.2. The client verifies
+//! the server's protection masks before creating a session. See
+//! [`StateProtectOps`] for the required operations.
+//!
+//! The optional `ssv` feature enables `secret_state_verifier(true)` with a
+//! privacy-protected GSS identity on TCP. The client uses SHA-256 and AES-256-CBC,
+//! requests eight key versions and verifies both SET_SSV digests. Reconnecting
+//! with the same client retains this state in memory. Keep your original client
+//! alive for recovery. A replacement process needs a fresh verifier. Callback
+//! workers cannot be combined with the high-level SSV option.
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "blocking", feature = "ssv", feature = "kerberos"))]
+//! # {
+//! use nfs::rpcsec_gss::{GssConfig, GssService};
+//! let mut client = nfs::v4::blocking::Client::builder("files.example.org")
+//!     .gss_auth(GssConfig::kerberos("nfs@files.example.org", GssService::Privacy)?)
+//!     .secret_state_verifier(true)
+//!     .initial_path("/export")
+//!     .connect()?;
+//! client.rotate_ssv()?;
+//! client.shutdown()?;
+//! # }
+//! # Ok::<(), nfs::Error>(())
+//! ```
+//!
+//! # Callbacks and server-side copies
+//!
+//! The managed callback worker handles read delegation recalls and completion
+//! of asynchronous NFSv4.2 copies. Enable `managed_offloads(true)` for those
+//! copies. For a cross-server transfer, authorize the destination with
+//! `copy_notify` on the source and call `copy_from` on the destination.
+//! Keep both clients alive until the transfer completes or is cancelled.
+//! Use [`callback`] for custom callback handling and [`pnfs`] for direct
+//! file-layout I/O.
 
 #![cfg_attr(not(any(feature = "blocking", feature = "tokio")), allow(dead_code))]
 
@@ -16,16 +67,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 
+mod acl;
+pub use acl::{AclAttributes, NfsAcl};
+
 #[cfg(feature = "blocking")]
 pub mod blocking;
 pub mod callback;
-mod client;
+pub(crate) mod client;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 pub(crate) mod lease;
 pub mod pnfs;
-mod proto;
+pub(crate) mod proto;
 #[cfg(all(test, any(feature = "blocking", feature = "tokio")))]
 mod recovery_tests;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod slots;
 
 #[cfg(feature = "tokio")]
 pub mod tokio;
@@ -45,43 +101,45 @@ pub use client::{
 };
 pub use proto::{
     ACCESS4_DELETE, ACCESS4_EXECUTE, ACCESS4_EXTEND, ACCESS4_LOOKUP, ACCESS4_MODIFY, ACCESS4_READ,
-    AccessResult, AppDataBlock, BasicAttributes, BindConnToSessionResult, Bitmap, CallbackSecParms,
-    ChannelDirFromClient, ChannelDirFromServer, CommitResult, CopyNotifyResult, CopyRequirements,
-    CopyResult, DelegationClaim, DeviceAddr, DeviceError, DeviceId, FATTR4_ACL, FATTR4_ACLSUPPORT,
-    FATTR4_ARCHIVE, FATTR4_CANSETTIME, FATTR4_CASE_INSENSITIVE, FATTR4_CASE_PRESERVING,
-    FATTR4_CHANGE, FATTR4_CHANGE_ATTR_TYPE, FATTR4_CHANGE_POLICY, FATTR4_CHOWN_RESTRICTED,
-    FATTR4_CLONE_BLKSIZE, FATTR4_DACL, FATTR4_DIR_NOTIF_DELAY, FATTR4_DIRENT_NOTIF_DELAY,
-    FATTR4_FH_EXPIRE_TYPE, FATTR4_FILEHANDLE, FATTR4_FILEID, FATTR4_FILES_AVAIL, FATTR4_FILES_FREE,
-    FATTR4_FILES_TOTAL, FATTR4_FS_CHARSET_CAP, FATTR4_FS_LAYOUT_TYPE, FATTR4_FS_LOCATIONS,
-    FATTR4_FS_LOCATIONS_INFO, FATTR4_FS_STATUS, FATTR4_FSID, FATTR4_HIDDEN, FATTR4_HOMOGENEOUS,
-    FATTR4_LAYOUT_ALIGNMENT, FATTR4_LAYOUT_BLKSIZE, FATTR4_LAYOUT_HINT, FATTR4_LAYOUT_TYPE,
-    FATTR4_LEASE_TIME, FATTR4_LINK_SUPPORT, FATTR4_MAXFILESIZE, FATTR4_MAXLINK, FATTR4_MAXNAME,
-    FATTR4_MAXREAD, FATTR4_MAXWRITE, FATTR4_MDSTHRESHOLD, FATTR4_MIMETYPE, FATTR4_MODE,
-    FATTR4_MODE_SET_MASKED, FATTR4_MOUNTED_ON_FILEID, FATTR4_NAMED_ATTR, FATTR4_NO_TRUNC,
-    FATTR4_NUMLINKS, FATTR4_OWNER, FATTR4_OWNER_GROUP, FATTR4_QUOTA_AVAIL_HARD,
-    FATTR4_QUOTA_AVAIL_SOFT, FATTR4_QUOTA_USED, FATTR4_RAWDEV, FATTR4_RDATTR_ERROR,
-    FATTR4_RETENTEVT_GET, FATTR4_RETENTEVT_SET, FATTR4_RETENTION_GET, FATTR4_RETENTION_HOLD,
-    FATTR4_RETENTION_SET, FATTR4_SACL, FATTR4_SEC_LABEL, FATTR4_SIZE, FATTR4_SPACE_AVAIL,
-    FATTR4_SPACE_FREE, FATTR4_SPACE_FREED, FATTR4_SPACE_TOTAL, FATTR4_SPACE_USED,
-    FATTR4_SUPPATTR_EXCLCREAT, FATTR4_SUPPORTED_ATTRS, FATTR4_SYMLINK_SUPPORT, FATTR4_SYSTEM,
-    FATTR4_TIME_ACCESS, FATTR4_TIME_ACCESS_SET, FATTR4_TIME_BACKUP, FATTR4_TIME_CREATE,
-    FATTR4_TIME_DELTA, FATTR4_TIME_METADATA, FATTR4_TIME_MODIFY, FATTR4_TIME_MODIFY_SET,
-    FATTR4_UNIQUE_HANDLES, Fattr, FileHandle, FileType, FsInfo, FsStat, GetDeviceInfoResult,
-    GetDeviceListResult, GetDirDelegationArgs, GetDirDelegationResult, IoAdviceType,
-    IoAdviseResult, IoInfo, Layout, LayoutCommitResult, LayoutContent, LayoutGetResult,
-    LayoutIomode, LayoutReturnResult, LayoutType, LayoutUpdate, LockDenied, LockType, NFS4_FHSIZE,
-    NFS4_MINOR_VERSION_LATEST, NFS4_MINOR_VERSION_SESSION_MIN, NFS4_MINOR_VERSION_V42,
-    NFS4_NSECONDS_PER_SECOND, NFS4_OPAQUE_LIMIT, NFS4_PORT, NFS4_PROGRAM, NFS4_SESSIONID_SIZE,
-    NFS4_VERIFIER_SIZE, NFS4_VERSION, NetLoc, NfsAce, NfsSpaceLimit, NfsTime,
-    OPEN4_SHARE_ACCESS_WANT_ANY_DELEG, OPEN4_SHARE_ACCESS_WANT_CANCEL,
-    OPEN4_SHARE_ACCESS_WANT_DELEG_MASK, OPEN4_SHARE_ACCESS_WANT_NO_DELEG,
-    OPEN4_SHARE_ACCESS_WANT_NO_PREFERENCE, OPEN4_SHARE_ACCESS_WANT_PUSH_DELEG_WHEN_UNCONTENDED,
-    OPEN4_SHARE_ACCESS_WANT_READ_DELEG, OPEN4_SHARE_ACCESS_WANT_SIGNAL_DELEG_WHEN_RESRC_AVAIL,
-    OPEN4_SHARE_ACCESS_WANT_WRITE_DELEG, OffloadStatusResult, OpCode, OpenDelegation,
-    OpenDelegationType, OpenNoneDelegation, OpenReadDelegation, OpenWriteDelegation, PathConf,
-    ReadPlusContent, ReadPlusResult, RpcGssService, SecInfo, SecInfoStyle, SeekContent, SeekResult,
-    SetAttrs, SetSsvResult, SetTime, StableHow, StateId, Status, Verifier, WhyNoDelegation,
-    WriteResponse,
+    ACCESS4_XALIST, ACCESS4_XAREAD, ACCESS4_XAWRITE, AccessResult, AppDataBlock, BasicAttributes,
+    BindConnToSessionResult, Bitmap, CallbackSecParms, ChannelDirFromClient, ChannelDirFromServer,
+    CommitResult, CopyNotifyResult, CopyRequirements, CopyResult, DelegationClaim, DeviceAddr,
+    DeviceError, DeviceId, FATTR4_ACL, FATTR4_ACLSUPPORT, FATTR4_ARCHIVE, FATTR4_CANSETTIME,
+    FATTR4_CASE_INSENSITIVE, FATTR4_CASE_PRESERVING, FATTR4_CHANGE, FATTR4_CHANGE_ATTR_TYPE,
+    FATTR4_CHANGE_POLICY, FATTR4_CHOWN_RESTRICTED, FATTR4_CLONE_BLKSIZE, FATTR4_DACL,
+    FATTR4_DIR_NOTIF_DELAY, FATTR4_DIRENT_NOTIF_DELAY, FATTR4_FH_EXPIRE_TYPE, FATTR4_FILEHANDLE,
+    FATTR4_FILEID, FATTR4_FILES_AVAIL, FATTR4_FILES_FREE, FATTR4_FILES_TOTAL,
+    FATTR4_FS_CHARSET_CAP, FATTR4_FS_LAYOUT_TYPE, FATTR4_FS_LOCATIONS, FATTR4_FS_LOCATIONS_INFO,
+    FATTR4_FS_STATUS, FATTR4_FSID, FATTR4_HIDDEN, FATTR4_HOMOGENEOUS, FATTR4_LAYOUT_ALIGNMENT,
+    FATTR4_LAYOUT_BLKSIZE, FATTR4_LAYOUT_HINT, FATTR4_LAYOUT_TYPE, FATTR4_LEASE_TIME,
+    FATTR4_LINK_SUPPORT, FATTR4_MAXFILESIZE, FATTR4_MAXLINK, FATTR4_MAXNAME, FATTR4_MAXREAD,
+    FATTR4_MAXWRITE, FATTR4_MDSTHRESHOLD, FATTR4_MIMETYPE, FATTR4_MODE, FATTR4_MODE_SET_MASKED,
+    FATTR4_MOUNTED_ON_FILEID, FATTR4_NAMED_ATTR, FATTR4_NO_TRUNC, FATTR4_NUMLINKS, FATTR4_OWNER,
+    FATTR4_OWNER_GROUP, FATTR4_QUOTA_AVAIL_HARD, FATTR4_QUOTA_AVAIL_SOFT, FATTR4_QUOTA_USED,
+    FATTR4_RAWDEV, FATTR4_RDATTR_ERROR, FATTR4_RETENTEVT_GET, FATTR4_RETENTEVT_SET,
+    FATTR4_RETENTION_GET, FATTR4_RETENTION_HOLD, FATTR4_RETENTION_SET, FATTR4_SACL,
+    FATTR4_SEC_LABEL, FATTR4_SIZE, FATTR4_SPACE_AVAIL, FATTR4_SPACE_FREE, FATTR4_SPACE_FREED,
+    FATTR4_SPACE_TOTAL, FATTR4_SPACE_USED, FATTR4_SUPPATTR_EXCLCREAT, FATTR4_SUPPORTED_ATTRS,
+    FATTR4_SYMLINK_SUPPORT, FATTR4_SYSTEM, FATTR4_TIME_ACCESS, FATTR4_TIME_ACCESS_SET,
+    FATTR4_TIME_BACKUP, FATTR4_TIME_CREATE, FATTR4_TIME_DELTA, FATTR4_TIME_METADATA,
+    FATTR4_TIME_MODIFY, FATTR4_TIME_MODIFY_SET, FATTR4_UNIQUE_HANDLES, FATTR4_XATTR_SUPPORT, Fattr,
+    FileHandle, FileType, FsInfo, FsStat, GetDeviceInfoResult, GetDeviceListResult,
+    GetDirDelegationArgs, GetDirDelegationResult, IoAdviceType, IoAdviseResult, IoInfo, Layout,
+    LayoutCommitResult, LayoutContent, LayoutGetResult, LayoutIomode, LayoutReturnResult,
+    LayoutType, LayoutUpdate, LockDenied, LockType, NFS4_FHSIZE, NFS4_MINOR_VERSION_LATEST,
+    NFS4_MINOR_VERSION_SESSION_MIN, NFS4_MINOR_VERSION_V42, NFS4_NSECONDS_PER_SECOND,
+    NFS4_OPAQUE_LIMIT, NFS4_PORT, NFS4_PROGRAM, NFS4_SESSIONID_SIZE, NFS4_VERIFIER_SIZE,
+    NFS4_VERSION, NetLoc, NfsAce, NfsSpaceLimit, NfsTime, OPEN4_SHARE_ACCESS_WANT_ANY_DELEG,
+    OPEN4_SHARE_ACCESS_WANT_CANCEL, OPEN4_SHARE_ACCESS_WANT_DELEG_MASK,
+    OPEN4_SHARE_ACCESS_WANT_NO_DELEG, OPEN4_SHARE_ACCESS_WANT_NO_PREFERENCE,
+    OPEN4_SHARE_ACCESS_WANT_PUSH_DELEG_WHEN_UNCONTENDED, OPEN4_SHARE_ACCESS_WANT_READ_DELEG,
+    OPEN4_SHARE_ACCESS_WANT_SIGNAL_DELEG_WHEN_RESRC_AVAIL, OPEN4_SHARE_ACCESS_WANT_WRITE_DELEG,
+    OffloadStatusResult, OpCode, OpenDelegation, OpenDelegationType, OpenNoneDelegation,
+    OpenReadDelegation, OpenWriteDelegation, PathConf, ReadPlusContent, ReadPlusResult,
+    RpcGssService, SecInfo, SecInfoStyle, SecurityOid, SeekContent, SeekResult, SetAttrs,
+    SetSsvResult, SetTime, SetXattrOption, SsvInfo, SsvParameters, StableHow, StateId,
+    StateProtectOps, StateProtection, Status, Verifier, WhyNoDelegation, WriteResponse,
+    XattrChange, XattrPage,
 };
 
 pub(crate) fn validate_owner_id(owner_id: &[u8]) -> Result<()> {

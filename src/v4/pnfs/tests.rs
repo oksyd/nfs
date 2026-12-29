@@ -15,6 +15,9 @@ pub(crate) struct Cluster {
 }
 struct State {
     data: Mutex<Vec<u8>>,
+    mirror: Mutex<Vec<u8>>,
+    flex_fail_second: AtomicBool,
+    reports: Mutex<Vec<(u8, u32)>>,
     events: Mutex<Vec<&'static str>>,
     next: AtomicU64,
     active: AtomicU64,
@@ -31,6 +34,7 @@ struct State {
     recall_acknowledged: AtomicBool,
     backchannel: Mutex<Option<mpsc::Sender<mpsc::SyncSender<()>>>>,
     connections: Mutex<Vec<(SocketAddr, TcpStream)>>,
+    source_ports: Mutex<Vec<u16>>,
     stop: Arc<AtomicBool>,
 }
 impl Cluster {
@@ -50,6 +54,9 @@ impl Cluster {
     pub fn start_v41_data_server() -> Self {
         Self::start_with(false, false, false, false, true, true, false)
     }
+    pub fn mirrored() -> Self {
+        Self::start_with(false, false, false, false, false, false, false)
+    }
     pub fn start_recalled_write() -> Self {
         Self::start_with(false, false, false, false, true, false, true)
     }
@@ -68,6 +75,9 @@ impl Cluster {
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(State {
             data: Mutex::new((0..512).map(|i| (i % 251) as u8).collect()),
+            mirror: Mutex::new((0..512).map(|i| (i % 251) as u8).collect()),
+            flex_fail_second: AtomicBool::new(false),
+            reports: Mutex::default(),
             events: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
             active: AtomicU64::new(0),
@@ -84,6 +94,7 @@ impl Cluster {
             recall_acknowledged: AtomicBool::new(false),
             backchannel: Mutex::new(None),
             connections: Mutex::new(Vec::new()),
+            source_ports: Mutex::new(Vec::new()),
             stop: stop.clone(),
         });
         let stopped = stop.clone();
@@ -99,6 +110,7 @@ impl Cluster {
                             .lock()
                             .unwrap()
                             .push((peer, stream.try_clone().unwrap()));
+                        state.source_ports.lock().unwrap().push(peer.port());
                         state.active.fetch_add(1, Ordering::AcqRel);
                         workers.push(std::thread::spawn(move || {
                             let _connection = ActiveConnection {
@@ -124,6 +136,18 @@ impl Cluster {
             stop,
             worker: Some(worker),
         }
+    }
+    pub fn mirror(&self) -> Vec<u8> {
+        self.state.mirror.lock().unwrap().clone()
+    }
+    pub fn fail_second(&self) {
+        self.state.flex_fail_second.store(true, Ordering::Release);
+    }
+    pub fn reports(&self) -> Vec<(u8, u32)> {
+        self.state.reports.lock().unwrap().clone()
+    }
+    pub fn source_ports(&self) -> Vec<u16> {
+        self.state.source_ports.lock().unwrap().clone()
     }
     pub fn contents(&self) -> Vec<u8> {
         self.state.data.lock().unwrap().clone()
@@ -181,7 +205,10 @@ impl Cluster {
         if self.state.ds_v41 {
             assert!(events.contains(&"ds_version_fallback"));
         }
-        if self.state.fail_write {
+        if self.state.flex_fail_second.load(Ordering::Acquire) {
+            assert!(!events.contains(&"layout_commit"));
+            assert_eq!(events.iter().filter(|e| **e == "write").count(), 1);
+        } else if self.state.fail_write {
             assert_eq!(events.iter().filter(|e| **e == "write").count(), 1);
         } else if self.state.fail_commit {
             assert!(
@@ -259,6 +286,7 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
     let mut ds = false;
     let mut opened = false;
     let mut layout = false;
+    let mut flex = false;
     let mut handle = 99;
     let mut backchannel = None;
     'records: while let Some(bytes) = read_record(&mut stream) {
@@ -417,7 +445,12 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                     assert!(opened);
                     assert!(!layout);
                     d.read_bool().unwrap();
-                    assert_eq!(d.read_u32().unwrap(), 1);
+                    let kind = LayoutType::decode(&mut d).unwrap();
+                    assert!(matches!(
+                        kind,
+                        LayoutType::NfsV4_1Files | LayoutType::FlexFiles
+                    ));
+                    flex = kind == LayoutType::FlexFiles;
                     d.read_u32().unwrap();
                     d.read_u64().unwrap();
                     d.read_u64().unwrap();
@@ -426,20 +459,45 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                     d.read_u32().unwrap();
                     layout = true;
                     let mut body = Encoder::new();
-                    body.write_fixed_opaque(&[4; 16]);
-                    body.write_u32(64 | u32::from(state.dense));
-                    body.write_u32(0);
-                    body.write_u64(0);
-                    body.write_u32(if state.dense { 2 } else { 1 });
-                    FileHandle::new(vec![10])
-                        .unwrap()
-                        .encode(&mut body)
-                        .unwrap();
-                    if state.dense {
-                        FileHandle::new(vec![11])
+                    if flex {
+                        body.write_u64(0);
+                        body.write_u32(2);
+                        for n in 0..2u8 {
+                            body.write_u32(1);
+                            body.write_fixed_opaque(&[4 + n; 16]);
+                            body.write_u32(10 - u32::from(n));
+                            StateId {
+                                seqid: 0,
+                                other: [2; 12],
+                            }
+                            .encode(&mut body)
+                            .unwrap();
+                            body.write_u32(1);
+                            FileHandle::new(vec![10 + n])
+                                .unwrap()
+                                .encode(&mut body)
+                                .unwrap();
+                            body.write_u32(0);
+                            body.write_u32(0);
+                        }
+                        body.write_u32(0);
+                        body.write_u32(0);
+                    } else {
+                        body.write_fixed_opaque(&[4; 16]);
+                        body.write_u32(64 | u32::from(state.dense));
+                        body.write_u32(0);
+                        body.write_u64(0);
+                        body.write_u32(if state.dense { 2 } else { 1 });
+                        FileHandle::new(vec![10])
                             .unwrap()
                             .encode(&mut body)
                             .unwrap();
+                        if state.dense {
+                            FileHandle::new(vec![11])
+                                .unwrap()
+                                .encode(&mut body)
+                                .unwrap();
+                        }
                     }
                     e.write_bool(true);
                     stateid(3).encode(&mut e).unwrap();
@@ -449,7 +507,7 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                         length: u64::MAX,
                         iomode: LayoutIomode::ReadWrite,
                         content: LayoutContent {
-                            layout_type: LayoutType::NfsV4_1Files,
+                            layout_type: kind,
                             body: body.into_bytes(),
                         },
                     }
@@ -457,13 +515,17 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                     .unwrap();
                 }
                 OpCode::GetDeviceInfo => {
-                    assert_eq!(d.read_fixed_opaque(16).unwrap(), [4; 16]);
-                    assert_eq!(d.read_u32().unwrap(), 1);
+                    let id = d.read_fixed_opaque(16).unwrap()[0];
+                    assert_eq!(d.read_u32().unwrap(), if flex { 4 } else { 1 });
                     d.read_u32().unwrap();
                     Bitmap::decode(&mut d).unwrap();
                     let mut body = Encoder::new();
-                    for n in [2, 0, 0, 1, 1] {
-                        body.write_u32(n);
+                    if flex {
+                        body.write_u32(1);
+                    } else {
+                        for n in [2, 0, 0, 1, 1] {
+                            body.write_u32(n);
+                        }
                     }
                     NetAddr {
                         netid: "tcp".into(),
@@ -471,7 +533,13 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                     }
                     .encode(&mut body)
                     .unwrap();
-                    e.write_u32(1);
+                    if flex {
+                        // Secondary mirror deliberately has a smaller WRITE limit.
+                        for v in [1, 4, 2, 64, if id == 4 { 64 } else { 11 }, 1] {
+                            body.write_u32(v);
+                        }
+                    }
+                    e.write_u32(if flex { 4 } else { 1 });
                     e.write_opaque(body.as_slice(), 1 << 20).unwrap();
                     e.write_u32(0);
                 }
@@ -482,6 +550,26 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                     assert_eq!(stateid.other, [2; 12]);
                     let offset = d.read_u64().unwrap();
                     assert!((10..=11).contains(&handle));
+                    // With sparse holes disabled, a sparse layout is our mirrored fixture.
+                    let mirrored = !state.dense && !state.holes;
+                    if mirrored
+                        && ((op == OpCode::Read && handle == 10)
+                            || (op == OpCode::Write
+                                && handle == 11
+                                && state.flex_fail_second.load(Ordering::Acquire)))
+                    {
+                        let mut reply = e.into_bytes();
+                        reply[24..28].copy_from_slice(&Status::Io.as_u32().to_be_bytes());
+                        let n = reply.len();
+                        reply[n - 4..].copy_from_slice(&Status::Io.as_u32().to_be_bytes());
+                        write_record(&mut stream, &reply);
+                        continue 'records;
+                    }
+                    let storage = if mirrored && handle == 11 {
+                        &state.mirror
+                    } else {
+                        &state.data
+                    };
                     let logical = if state.dense {
                         ((offset / 64) * 2 + u64::from(handle - 10)) * 64 + offset % 64
                     } else {
@@ -498,8 +586,8 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                     }
                     if op == OpCode::Read {
                         let count = d.read_u32().unwrap() as usize;
-                        assert!(count as u64 <= 64 - offset % 64);
-                        let data = state.data.lock().unwrap();
+                        assert!(mirrored || count as u64 <= 64 - offset % 64);
+                        let data = storage.lock().unwrap();
                         let start = (logical as usize).min(data.len());
                         let end = (start + count).min(data.len());
                         if state.holes && logical < 128 {
@@ -512,7 +600,7 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                     } else {
                         assert_eq!(d.read_u32().unwrap(), 2);
                         let bytes = d.read_opaque(1 << 20).unwrap();
-                        assert!(bytes.len() as u64 <= 64 - offset % 64);
+                        assert!(mirrored || bytes.len() as u64 <= 64 - offset % 64);
                         if state.recall_write {
                             assert!(
                                 !state.recall_sent.swap(true, Ordering::AcqRel),
@@ -521,7 +609,7 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                         }
                         state.events.lock().unwrap().push("write");
                         write_reply = true;
-                        let mut data = state.data.lock().unwrap();
+                        let mut data = storage.lock().unwrap();
                         let end = logical as usize + bytes.len();
                         if end > data.len() {
                             data.resize(end, 0);
@@ -577,7 +665,7 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                     assert!(d.read_bool().unwrap());
                     d.read_u64().unwrap();
                     assert!(!d.read_bool().unwrap());
-                    assert_eq!(d.read_u32().unwrap(), 1);
+                    assert_eq!(d.read_u32().unwrap(), if flex { 4 } else { 1 });
                     assert!(d.read_opaque(1024).unwrap().is_empty());
                     e.write_bool(false);
                     state.events.lock().unwrap().push("layout_commit");
@@ -585,7 +673,7 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                 OpCode::LayoutReturn => {
                     assert!(opened && layout);
                     assert!(!d.read_bool().unwrap());
-                    assert_eq!(d.read_u32().unwrap(), 1);
+                    assert_eq!(d.read_u32().unwrap(), if flex { 4 } else { 1 });
                     assert_eq!(d.read_u32().unwrap(), 3);
                     assert_eq!(d.read_u32().unwrap(), 1);
                     d.read_u64().unwrap();
@@ -603,7 +691,25 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<State>) {
                         stateid(3)
                     };
                     assert_eq!(StateId::decode(&mut d).unwrap(), expected);
-                    d.read_opaque(1024).unwrap();
+                    let report = d.read_opaque(1024).unwrap();
+                    if flex {
+                        let mut errors = Decoder::new(report);
+                        for _ in 0..errors.read_u32().unwrap() {
+                            errors.read_u64().unwrap();
+                            errors.read_u64().unwrap();
+                            assert_eq!(StateId::decode(&mut errors).unwrap(), stateid(3));
+                            assert_eq!(errors.read_u32().unwrap(), 1);
+                            let device = errors.read_fixed_opaque(16).unwrap()[0];
+                            assert_eq!(errors.read_u32().unwrap(), Status::Io.as_u32());
+                            state
+                                .reports
+                                .lock()
+                                .unwrap()
+                                .push((device, errors.read_u32().unwrap()));
+                        }
+                        assert_eq!(errors.read_u32().unwrap(), 0);
+                        errors.finish().unwrap();
+                    }
                     layout = false;
                     e.write_bool(false);
                     state.events.lock().unwrap().push("layout_return");

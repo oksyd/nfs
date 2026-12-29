@@ -15,6 +15,8 @@ services:
     volumes:
       - ../../target:/build:ro
       - kerberos-export:/export
+    tmpfs:
+      - /tmp/native-handles:rw,mode=1777
     healthcheck:
       test: ["CMD-SHELL", "klist -s && rpcinfo -n 2049 -t 127.0.0.1 100003 4 >/dev/null 2>&1"]
       interval: 2s

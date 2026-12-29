@@ -1,6 +1,7 @@
 //! Scripted RPC peers exercise recovery without requiring a running NFS server.
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use crate::xdr::{Decode, Decoder, Encode, Encoder, to_bytes};
 
 pub(super) struct Server {
     pub addr: SocketAddr,
+    client_addresses: Arc<Mutex<Vec<SocketAddr>>>,
     thread: JoinHandle<()>,
 }
 
@@ -18,13 +20,18 @@ impl Server {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
+        let client_addresses = Arc::new(Mutex::new(Vec::new()));
+        let accepted_addresses = Arc::clone(&client_addresses);
         let thread = thread::spawn(move || {
             let mut workers = Vec::new();
             for script in connections {
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 let stream = loop {
                     match listener.accept() {
-                        Ok((stream, _)) => break stream,
+                        Ok((stream, peer)) => {
+                            accepted_addresses.lock().unwrap().push(peer);
+                            break stream;
+                        }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             assert!(
                                 std::time::Instant::now() < deadline,
@@ -41,7 +48,15 @@ impl Server {
                 worker.join().unwrap();
             }
         });
-        Self { addr, thread }
+        Self {
+            addr,
+            client_addresses,
+            thread,
+        }
+    }
+
+    pub fn client_addresses(&self) -> Vec<SocketAddr> {
+        self.client_addresses.lock().unwrap().clone()
     }
 
     pub fn finish(self) {
@@ -53,6 +68,7 @@ pub(super) struct Step {
     operations: Vec<Operation>,
     client_id: u64,
     error: Option<Status>,
+    error_at: Option<usize>,
     disconnect: bool,
     session_id: Option<u8>,
     sequence_flags: u32,
@@ -66,6 +82,7 @@ impl Step {
             operations,
             client_id: 1,
             error: None,
+            error_at: None,
             disconnect: false,
             session_id: None,
             sequence_flags: 0,
@@ -77,6 +94,16 @@ impl Step {
     pub fn fail(operations: Vec<Operation>, error: Status) -> Self {
         Self {
             error: Some(error),
+            ..Self::ok(operations)
+        }
+    }
+
+    pub fn fail_at(operations: Vec<Operation>, index: usize, error: Status) -> Self {
+        assert!(index < operations.len());
+        assert!(!error.is_ok());
+        Self {
+            error: Some(error),
+            error_at: Some(index),
             ..Self::ok(operations)
         }
     }
@@ -133,10 +160,15 @@ fn serve(mut stream: TcpStream, script: Vec<Step>) {
         }
         e.write_u32(step.error.unwrap_or(Status::Ok).as_u32());
         e.write_string(&tag, 1024).unwrap();
-        e.write_u32(step.operations.len() as u32);
-        for (i, op) in step.operations.iter().enumerate() {
+        // A COMPOUND stops at the first failed operation; unexecuted operations
+        // must not appear in the reply, even though they were in the request.
+        let result_count = step
+            .error_at
+            .map_or(step.operations.len(), |index| index + 1);
+        e.write_u32(result_count as u32);
+        for (i, op) in step.operations.iter().take(result_count).enumerate() {
             e.write_u32(op.op_code().as_u32());
-            let status = if i + 1 == step.operations.len() {
+            let status = if i + 1 == result_count {
                 step.error.unwrap_or(Status::Ok)
             } else {
                 Status::Ok
@@ -212,6 +244,44 @@ fn reply_body(
         }
         Operation::Lock(_) | Operation::LockUnlock(_) => stateid(22).encode(e).unwrap(),
         Operation::Close { stateid, .. } => stateid.encode(e).unwrap(),
+        Operation::GetAttr(request) => {
+            let mut values = Encoder::new();
+            if request.contains(FATTR4_SUPPORTED_ATTRS) {
+                assert_eq!(
+                    *request,
+                    Bitmap::from_known_attrs(&[FATTR4_SUPPORTED_ATTRS])
+                );
+                Bitmap::from_known_attrs(&[
+                    FATTR4_SUPPORTED_ATTRS,
+                    FATTR4_LEASE_TIME,
+                    FATTR4_MAXREAD,
+                    FATTR4_MAXWRITE,
+                ])
+                .encode(&mut values)
+                .unwrap();
+            } else {
+                assert_eq!(
+                    *request,
+                    Bitmap::from_known_attrs(
+                        &[FATTR4_LEASE_TIME, FATTR4_MAXREAD, FATTR4_MAXWRITE,]
+                    )
+                );
+                values.write_u32(30);
+                values.write_u64(65_536);
+                values.write_u64(32_768);
+            }
+            Fattr {
+                attrmask: request.clone(),
+                attr_vals: values.into_bytes(),
+            }
+            .encode(e)
+            .unwrap();
+        }
+        Operation::GetFh => FileHandle::new(vec![3]).unwrap().encode(e).unwrap(),
+        Operation::Read { .. } => {
+            e.write_bool(true);
+            e.write_opaque(b"data", NFS4_MAX_IO).unwrap();
+        }
         Operation::TestStateIds(ids) => {
             e.write_u32(ids.len() as u32);
             for i in 0..ids.len() {
@@ -261,6 +331,116 @@ pub(super) fn sequence(client: u8, seq: u32, ops: Vec<Operation>) -> Vec<Operati
 
 pub(super) fn handshake(client_id: u64, complete: bool) -> Vec<Step> {
     handshake_on(client_id, client_id as u8, complete)
+}
+
+fn denied_initial_path(path: &str) -> Vec<Step> {
+    let mut steps = handshake(1, true);
+    let mut ops = vec![Operation::PutRootFh];
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        ops.push(Operation::Lookup(name.to_owned()));
+    }
+    ops.push(Operation::GetAttr(Bitmap::from_known_attrs(&[
+        FATTR4_SUPPORTED_ATTRS,
+    ])));
+    steps.push(Step::fail(sequence(1, 2, ops), Status::Perm));
+    steps.push(Step::ok(vec![Operation::DestroySession([1; 16])]));
+    steps
+}
+
+pub(super) fn denied_initial_path_script() -> Server {
+    Server::start(vec![denied_initial_path("/NFS")])
+}
+
+pub(super) fn denied_lookup_script() -> Server {
+    let mut steps = handshake(1, true);
+    steps.push(Step::fail_at(
+        sequence(
+            1,
+            2,
+            vec![
+                Operation::PutRootFh,
+                Operation::Lookup("NFS".to_owned()),
+                Operation::GetAttr(Bitmap::from_known_attrs(&[FATTR4_SUPPORTED_ATTRS])),
+            ],
+        ),
+        2, // SEQUENCE, PUTROOTFH succeed; LOOKUP fails before GETATTR executes.
+        Status::Perm,
+    ));
+    steps.push(Step::ok(vec![Operation::DestroySession([1; 16])]));
+    Server::start(vec![steps])
+}
+
+/// Root metadata is denied while the exported directory and file are usable.
+/// Every initial/recovery request is checked on the wire, including I/O limits.
+pub(super) fn initial_path_script() -> Server {
+    let mut initial = handshake(1, true);
+    let mut recovered = handshake_on(1, 2, false);
+    recovered.push(Step::ok(sequence(
+        2,
+        1,
+        vec![Operation::ReclaimComplete { one_fs: false }],
+    )));
+    for (steps, session, owner_seqid) in [(&mut initial, 1, 1), (&mut recovered, 2, 3)] {
+        for (sequence_id, attrs) in [
+            (2, vec![FATTR4_SUPPORTED_ATTRS]),
+            (3, vec![FATTR4_LEASE_TIME, FATTR4_MAXREAD, FATTR4_MAXWRITE]),
+        ] {
+            steps.push(Step::ok(sequence(
+                session,
+                sequence_id,
+                vec![
+                    Operation::PutRootFh,
+                    Operation::Lookup("NFS".into()),
+                    Operation::GetAttr(Bitmap::from_known_attrs(&attrs)),
+                ],
+            )));
+        }
+        steps.push(Step::ok(sequence(
+            session,
+            4,
+            vec![
+                Operation::PutRootFh,
+                Operation::Lookup("NFS".into()),
+                Operation::Open(OpenArgs {
+                    seqid: owner_seqid,
+                    share_access: OPEN4_SHARE_ACCESS_READ | OPEN4_SHARE_ACCESS_WANT_NO_DELEG,
+                    share_deny: OPEN4_SHARE_DENY_NONE,
+                    owner: OpenOwner {
+                        client_id: 1,
+                        owner: b"download-owner".to_vec(),
+                    },
+                    openhow: OpenHow::NoCreate,
+                    claim: OpenClaim::Null("aa.log".into()),
+                }),
+                Operation::GetFh,
+            ],
+        )));
+        steps.push(Step::ok(sequence(
+            session,
+            5,
+            vec![
+                Operation::PutFh(FileHandle::new(vec![3]).unwrap()),
+                Operation::Read {
+                    stateid: stateid(11),
+                    offset: 0,
+                    count: 65_536,
+                },
+            ],
+        )));
+        steps.push(Step::ok(sequence(
+            session,
+            6,
+            vec![
+                Operation::PutFh(FileHandle::new(vec![3]).unwrap()),
+                Operation::Close {
+                    seqid: owner_seqid + 1,
+                    stateid: stateid(11),
+                },
+            ],
+        )));
+        steps.push(Step::ok(vec![Operation::DestroySession([session; 16])]));
+    }
+    Server::start(vec![denied_initial_path("/"), initial, recovered])
 }
 
 fn handshake_on(client_id: u64, session: u8, complete: bool) -> Vec<Step> {

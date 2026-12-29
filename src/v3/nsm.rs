@@ -5,6 +5,26 @@
 //! must resolve to this client from the NFS server. Both TCP and UDP callbacks
 //! are registered; notifications are accepted only from the configured local
 //! daemon address and must contain the private SM_MON cookie.
+//!
+//! # Recovering a monitored lock
+//!
+//! Obtain the handle from the NFSv3 client and use the remote lock manager's
+//! address for `nlm_address`. The status monitor and rpcbind endpoints in
+//! [`NsmConfig`] refer to local daemons. Check the grant before relying on it.
+//! A successful check is a snapshot and cannot prevent a subsequent reboot.
+//!
+//! ```no_run
+//! use nfs::v3::{FileHandle, nsm::{MonitoredNlmClient, NsmConfig}};
+//! use std::net::SocketAddr;
+//!
+//! fn check_grant(handle: FileHandle, nlm_address: SocketAddr) -> nfs::Result<()> {
+//!     let config = NsmConfig::new("files.example.com", nlm_address, "worker.example.com");
+//!     let manager = MonitoredNlmClient::connect(config)?;
+//!     let result = manager.lock(handle, true, 0, 0).and_then(|grant| grant.check());
+//!     manager.shutdown()?;
+//!     result
+//! }
+//! ```
 use super::nlm::{NlmClient, NlmLock, NlmLockRequest, NlmStatus};
 use super::{FileHandle, Transport};
 use crate::rpc::{Auth, RpcClient};
@@ -31,15 +51,27 @@ static NEXT_LOCK: AtomicU64 = AtomicU64::new(1);
 /// external service; this API does not change its persistent state files.
 #[derive(Debug, Clone)]
 pub struct NsmConfig {
+    /// Server name registered with the local status monitor. Notifications must match this name.
     pub server_name: String,
+    /// Address and port of the remote NLMv4 service, also used during reclaim.
     pub nlm_address: SocketAddr,
+    /// Local hostname that the server can resolve for lock monitoring.
     pub caller_name: String,
+    /// IPv4 loopback address of the local status monitor.
     pub statd_address: SocketAddr,
+    /// IPv4 loopback address where the callback program is registered with rpcbind.
     pub rpcbind_address: SocketAddr,
+    /// Local IPv4 loopback address for both TCP and UDP callbacks. Port zero chooses a free
+    /// port.
     pub callback_bind: SocketAddr,
+    /// AUTH_SYS credentials for lock manager calls.
     pub auth: AuthSys,
+    /// Transport used to contact the remote lock manager.
     pub transport: Transport,
+    /// Positive socket timeout for each RPC operation.
     pub timeout: Duration,
+    /// Positive time budget for starting reclaim attempts after a notification. In-flight calls
+    /// can finish later.
     pub recovery_timeout: Duration,
 }
 impl NsmConfig {
@@ -68,9 +100,13 @@ impl NsmConfig {
 /// State of a monitored lock after an NSM notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitoredLockState {
+    /// The manager currently considers the grant usable.
     Held,
+    /// Reclaim is pending. Pause operations that depend on the grant.
     Recovering,
+    /// An unlock succeeded. All clones of this token observe the release.
     Released,
+    /// The grant could not be recovered. Revalidate protected data before acquiring a new lock.
     Lost(NlmStatus),
 }
 
@@ -83,6 +119,8 @@ pub struct MonitoredLock {
     recovering: Arc<AtomicBool>,
 }
 impl MonitoredLock {
+    /// Reads the current state shared by all clones. A notification can change it after this
+    /// call.
     pub fn state(&self) -> MonitoredLockState {
         match self.state.load(Ordering::Acquire) {
             HELD if self.recovering.load(Ordering::Acquire) => MonitoredLockState::Recovering,
@@ -93,6 +131,11 @@ impl MonitoredLock {
         }
     }
     /// Fails while recovery is in progress, after unlock, or after lock loss.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Nlm`] for a lost grant and [`Error::Protocol`] for a
+    /// recovering or released grant.
     pub fn check(&self) -> Result<()> {
         match self.state() {
             MonitoredLockState::Held => Ok(()),
@@ -116,6 +159,7 @@ struct Inner {
 }
 struct Runtime {
     config: NsmConfig,
+    reserved_port: bool,
     callback_version: u32,
     private: [u8; 16],
     monitor_state: i32,
@@ -142,7 +186,24 @@ impl std::fmt::Debug for MonitoredNlmClient {
 }
 
 impl MonitoredNlmClient {
+    /// Registers local callbacks, asks statd to monitor the remote host and connects to NLM.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid names, zero timeouts and non-loopback or IPv6 local service addresses.
+    /// Registration, socket and worker startup failures are returned to the caller.
     pub fn connect(config: NsmConfig) -> Result<Self> {
+        Self::connect_with_reserved_port(config, false)
+    }
+
+    /// Requires reserved source ports for NLM, local statd, and rpcbind calls
+    /// when enabled. Recovery and cleanup retain this setting.
+    ///
+    /// # Errors
+    ///
+    /// Fails on invalid configuration, callback or daemon registration errors, or an
+    /// unavailable NLM endpoint. A required reserved port must be bindable.
+    pub fn connect_with_reserved_port(config: NsmConfig, reserved_port: bool) -> Result<Self> {
         if config.timeout.is_zero()
             || config.recovery_timeout.is_zero()
             || !config.statd_address.is_ipv4()
@@ -174,29 +235,36 @@ impl MonitoredNlmClient {
         }
         let callback_version =
             0x4000_0000 | (u32::from_be_bytes(private[..4].try_into().unwrap()) & 0x1fff_ffff);
-        if let Err(error) = register(&config, callback_version, callback_address.port(), true) {
-            let _ = register(&config, callback_version, 0, false);
+        if let Err(error) = register(
+            &config,
+            callback_version,
+            callback_address.port(),
+            true,
+            reserved_port,
+        ) {
+            let _ = register(&config, callback_version, 0, false, reserved_port);
             return Err(error);
         }
-        let monitored = monitor(&config, callback_version, &private, true);
+        let monitored = monitor(&config, callback_version, &private, true, reserved_port);
         let monitor_state = match monitored {
             Ok(state) => state,
             Err(err) => {
-                let _ = monitor(&config, callback_version, &private, false);
-                let _ = register(&config, callback_version, 0, false);
+                let _ = monitor(&config, callback_version, &private, false, reserved_port);
+                let _ = register(&config, callback_version, 0, false, reserved_port);
                 return Err(err);
             }
         };
-        let client = match NlmClient::connect(
+        let client = match NlmClient::connect_with_reserved_port(
             config.nlm_address,
             config.auth.clone(),
             Some(config.timeout),
             config.transport,
+            reserved_port,
         ) {
             Ok(client) => client,
             Err(err) => {
-                let _ = monitor(&config, callback_version, &private, false);
-                let _ = register(&config, callback_version, 0, false);
+                let _ = monitor(&config, callback_version, &private, false, reserved_port);
+                let _ = register(&config, callback_version, 0, false, reserved_port);
                 return Err(err);
             }
         };
@@ -220,14 +288,15 @@ impl MonitoredNlmClient {
         {
             Ok(worker) => worker,
             Err(error) => {
-                let _ = monitor(&config, callback_version, &private, false);
-                let _ = register(&config, callback_version, 0, false);
+                let _ = monitor(&config, callback_version, &private, false, reserved_port);
+                let _ = register(&config, callback_version, 0, false, reserved_port);
                 return Err(error.into());
             }
         };
         Ok(Self {
             runtime: Arc::new(Runtime {
                 config,
+                reserved_port,
                 callback_version,
                 private,
                 monitor_state,
@@ -240,17 +309,27 @@ impl MonitoredNlmClient {
             }),
         })
     }
+    /// Returns the actual local TCP and UDP endpoint receiving NSM notifications.
     pub fn callback_address(&self) -> SocketAddr {
         self.runtime.callback_address
     }
+    /// Returns true while the recovery worker processes a server restart. Check each grant after
+    /// recovery completes.
     pub fn is_recovering(&self) -> bool {
         self.runtime.recovering.load(Ordering::Acquire)
     }
+    /// Returns the local reboot state supplied by statd when monitoring began.
     pub fn local_monitor_state(&self) -> i32 {
         self.runtime.monitor_state
     }
     /// Acquires a nonblocking monitored lock. Recovery never silently replaces
     /// a lost grant with an ordinary new lock.
+    ///
+    /// # Errors
+    ///
+    /// Rejects overflowing ranges and requests during recovery or after shutdown.
+    /// Contention returns [`Error::Nlm`]. A lost reply may require
+    /// [`Self::unlock_all`].
     pub fn lock(
         &self,
         file_handle: FileHandle,
@@ -311,6 +390,11 @@ impl MonitoredNlmClient {
         }
     }
     /// Unlocks even a lost grant; on failure the token and owner are retained.
+    ///
+    /// # Errors
+    ///
+    /// Rejects tokens from another manager. A failed release leaves the token tracked
+    /// so the caller can retry.
     pub fn unlock(&self, token: &MonitoredLock) -> Result<()> {
         if token.manager != self.runtime.callback_version {
             return Err(Error::Protocol(
@@ -330,6 +414,11 @@ impl MonitoredNlmClient {
         Ok(())
     }
     /// Releases known grants and any acquisitions whose replies were lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first release failure. Earlier releases remain effective and
+    /// subsequent requests remain tracked.
     pub fn unlock_all(&self) -> Result<()> {
         let mut inner = self.runtime.inner.lock().map_err(poison)?;
         reconnect_if_needed(&mut inner, &self.runtime.config);
@@ -348,6 +437,10 @@ impl MonitoredNlmClient {
     }
     /// Unlocks all grants and unregisters the NSM callback. An unlock failure
     /// leaves the manager alive so the application can retry cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Fails if locks cannot be released or the local daemons reject unregistration.
     pub fn shutdown(&self) -> Result<()> {
         self.unlock_all()?;
         self.runtime.stop.store(true, Ordering::Release);
@@ -359,12 +452,14 @@ impl MonitoredNlmClient {
             self.runtime.callback_version,
             &self.runtime.private,
             false,
+            self.runtime.reserved_port,
         )?;
         register(
             &self.runtime.config,
             self.runtime.callback_version,
             0,
             false,
+            self.runtime.reserved_port,
         )?;
         self.runtime.unregistered.store(true, Ordering::Release);
         Ok(())
@@ -409,8 +504,20 @@ impl Drop for Runtime {
                 }
             }
         }
-        let _ = monitor(&self.config, self.callback_version, &self.private, false);
-        let _ = register(&self.config, self.callback_version, 0, false);
+        let _ = monitor(
+            &self.config,
+            self.callback_version,
+            &self.private,
+            false,
+            self.reserved_port,
+        );
+        let _ = register(
+            &self.config,
+            self.callback_version,
+            0,
+            false,
+            self.reserved_port,
+        );
     }
 }
 
@@ -438,11 +545,13 @@ fn monitor(
     callback_version: u32,
     private: &[u8; 16],
     register: bool,
+    reserved_port: bool,
 ) -> Result<i32> {
-    let mut rpc = RpcClient::connect_with_timeout(
+    let mut rpc = RpcClient::connect_with_reserved_port(
         config.statd_address,
         Auth::sys(config.auth.clone()),
         Some(config.timeout),
+        reserved_port,
     )?;
     let bytes = rpc.call(
         NSM_PROGRAM,
@@ -465,12 +574,19 @@ fn monitor(
     d.finish()?;
     Ok(state)
 }
-fn register(config: &NsmConfig, callback_version: u32, port: u16, set: bool) -> Result<()> {
+fn register(
+    config: &NsmConfig,
+    callback_version: u32,
+    port: u16,
+    set: bool,
+    reserved_port: bool,
+) -> Result<()> {
     for protocol in [6, 17] {
-        let mut rpc = RpcClient::connect_with_timeout(
+        let mut rpc = RpcClient::connect_with_reserved_port(
             config.rpcbind_address,
             Auth::sys(config.auth.clone()),
             Some(config.timeout),
+            reserved_port,
         )?;
         let args = super::portmap::Mapping {
             program: 100021,
@@ -695,12 +811,43 @@ pub struct TokioMonitoredNlmClient {
 }
 #[cfg(feature = "tokio")]
 impl TokioMonitoredNlmClient {
+    /// Registers the status monitor and connects to NLM on Tokio's blocking pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns setup errors from [`MonitoredNlmClient::connect`] or a worker failure.
     pub async fn connect(config: NsmConfig) -> Result<Self> {
-        let client = ::tokio::task::spawn_blocking(move || MonitoredNlmClient::connect(config))
-            .await
-            .map_err(|error| Error::Protocol(format!("NSM worker failed: {error}")))??;
+        Self::connect_with_reserved_port(config, false).await
+    }
+
+    /// Requires reserved source ports for NLM, local statd, and rpcbind calls
+    /// when enabled. Recovery and cleanup retain this setting.
+    ///
+    /// # Errors
+    ///
+    /// Fails on invalid configuration, callback or daemon registration errors, or an
+    /// unavailable NLM endpoint. A required reserved port must be bindable.
+    pub async fn connect_with_reserved_port(
+        config: NsmConfig,
+        reserved_port: bool,
+    ) -> Result<Self> {
+        let client = ::tokio::task::spawn_blocking(move || {
+            MonitoredNlmClient::connect_with_reserved_port(config, reserved_port)
+        })
+        .await
+        .map_err(|error| Error::Protocol(format!("NSM worker failed: {error}")))??;
         Ok(Self { client })
     }
+    /// Requests a monitored lock without waiting for a conflicting owner. A zero length extends
+    /// through EOF.
+    ///
+    /// Cancelling the future does not stop an already running blocking call. Use
+    /// [`Self::unlock_all`] to clean up outstanding grants after pending operations finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Nlm`] on denial. The manager rejects overflowing ranges and new
+    /// requests during recovery or after shutdown.
     pub async fn lock(
         &self,
         handle: FileHandle,
@@ -713,6 +860,13 @@ impl TokioMonitoredNlmClient {
             .await
             .map_err(|error| Error::Protocol(format!("NSM worker failed: {error}")))?
     }
+    /// Releases this manager's grant, including a lost grant. Successful release updates every
+    /// clone of the token.
+    ///
+    /// # Errors
+    ///
+    /// A token from another manager is invalid. An RPC failure leaves the request tracked for
+    /// later cleanup.
     pub async fn unlock(&self, lock: &MonitoredLock) -> Result<()> {
         let client = self.client.clone();
         let lock = lock.clone();
@@ -720,18 +874,34 @@ impl TokioMonitoredNlmClient {
             .await
             .map_err(|error| Error::Protocol(format!("NSM worker failed: {error}")))?
     }
+    /// Releases known and uncertain grants. A failed unlock stops the pass and leaves the
+    /// remaining requests tracked.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first release failure. Earlier releases remain effective and
+    /// subsequent requests remain tracked.
     pub async fn unlock_all(&self) -> Result<()> {
         let client = self.client.clone();
         ::tokio::task::spawn_blocking(move || client.unlock_all())
             .await
             .map_err(|error| Error::Protocol(format!("NSM worker failed: {error}")))?
     }
+    /// Unlocks outstanding grants, stops recovery, then unregisters monitoring and callbacks.
+    /// This affects all clones of the manager.
+    ///
+    /// # Errors
+    ///
+    /// If unlocking fails, the manager remains active so callers can retry. Daemon errors can
+    /// also prevent unregistration.
     pub async fn shutdown(&self) -> Result<()> {
         let client = self.client.clone();
         ::tokio::task::spawn_blocking(move || client.shutdown())
             .await
             .map_err(|error| Error::Protocol(format!("NSM worker failed: {error}")))?
     }
+    /// Reports a recovery in progress. Use [`MonitoredLock::check`] to verify an individual
+    /// grant.
     pub fn is_recovering(&self) -> bool {
         self.client.is_recovering()
     }
@@ -748,6 +918,7 @@ mod tests {
     }
     impl Server {
         fn start(
+            reserved_port: bool,
             mut handler: impl FnMut(u32, u32, &mut Decoder<'_>) -> Vec<u8> + Send + 'static,
         ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -757,7 +928,7 @@ mod tests {
             let stopping = stop.clone();
             let task = std::thread::spawn(move || {
                 while !stopping.load(Ordering::Acquire) {
-                    let Ok((mut stream, _)) = listener.accept() else {
+                    let Ok((mut stream, peer)) = listener.accept() else {
                         std::thread::sleep(Duration::from_millis(2));
                         continue;
                     };
@@ -768,6 +939,9 @@ mod tests {
                         let mut header = [0; 4];
                         if stream.read_exact(&mut header).is_err() {
                             break;
+                        }
+                        if reserved_port {
+                            assert!(peer.port() < 1024);
                         }
                         let size = (u32::from_be_bytes(header) & 0x7fff_ffff) as usize;
                         assert!(size < 8192);
@@ -828,8 +1002,8 @@ mod tests {
             Ok(())
         }
     }
-    fn exercise(reclaim_status: NlmStatus) {
-        let rpcbind = Server::start(|program, procedure, d| {
+    fn exercise(reclaim_status: NlmStatus, reserved_port: bool) {
+        let rpcbind = Server::start(reserved_port, |program, procedure, d| {
             assert_eq!(program, 100000);
             assert!(procedure == 1 || procedure == 2);
             for _ in 0..4 {
@@ -837,7 +1011,7 @@ mod tests {
             }
             1u32.to_be_bytes().to_vec()
         });
-        let statd = Server::start(|program, procedure, d| {
+        let statd = Server::start(reserved_port, |program, procedure, d| {
             assert_eq!(program, 100024);
             assert_eq!(d.read_string(1024).unwrap(), "server");
             d.read_string(1024).unwrap();
@@ -856,7 +1030,7 @@ mod tests {
         });
         let reclaims = Arc::new(AtomicU32::new(0));
         let observed = reclaims.clone();
-        let nlm = Server::start(move |program, procedure, d| {
+        let nlm = Server::start(reserved_port, move |program, procedure, d| {
             assert_eq!(program, 100021);
             assert!(procedure == 2 || procedure == 4);
             let cookie = d.read_opaque_vec(1024).unwrap();
@@ -890,7 +1064,8 @@ mod tests {
         let mut config = NsmConfig::new("server", nlm.address, "client");
         config.rpcbind_address = rpcbind.address;
         config.statd_address = statd.address;
-        let manager = MonitoredNlmClient::connect(config).unwrap();
+        let manager =
+            MonitoredNlmClient::connect_with_reserved_port(config, reserved_port).unwrap();
         assert_eq!(manager.local_monitor_state(), 77);
         let token = manager
             .lock(FileHandle::new(b"handle".to_vec()).unwrap(), true, 0, 0)
@@ -941,10 +1116,17 @@ mod tests {
     }
     #[test]
     fn nsm_notification_reclaims_monitored_lock() {
-        exercise(NlmStatus::Granted);
+        exercise(NlmStatus::Granted, false);
     }
     #[test]
     fn nsm_failed_reclaim_reports_lost_without_normal_reacquisition() {
-        exercise(NlmStatus::DeniedGracePeriod);
+        exercise(NlmStatus::DeniedGracePeriod, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires permission to bind reserved source ports"]
+    fn nsm_reserved_port_covers_registration_recovery_and_cleanup() {
+        exercise(NlmStatus::Granted, true);
     }
 }

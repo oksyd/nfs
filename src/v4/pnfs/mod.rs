@@ -1,8 +1,63 @@
-//! pNFS file-layout decoding and data-server I/O.
+//! pNFS layout decoding, mapping and direct storage I/O.
+//!
+//! [block] covers RFC 5663 block layouts and [scsi] covers RFC 8154 SCSI
+//! layouts. Both use the [volume] topology mapper, explicit storage adapters,
+//! and methods on the blocking and Tokio clients. [object] covers OSD-2
+//! devices. Each layout requires a compatible metadata server and an
+//! independently authorized storage transport.
 //!
 //! Implements the NFSv4.1 file layout (RFC 8881 section 13), including sparse
-//! and dense stripes and alternative network paths. Other layout types require
-//! their own storage protocols and are not treated as file layouts.
+//! and dense stripes and alternative network paths. For RFC 8435 flexible
+//! files, pass [`LayoutType::FlexFiles`] to `read_pnfs_range_with_layout` or
+//! `write_pnfs_at_with_layout`. Direct I/O requires tightly coupled NFSv4.1
+//! or NFSv4.2 data servers. Reads try mirrors in efficiency order. Writes
+//! commit every replica before publishing the common range to the metadata
+//! server, unless the storage devices replicate (`FF_FLAGS_WRITE_ONE_MIRROR`).
+//! A failed mirrored write may have modified some replicas. The client
+//! reports the failure on LAYOUTRETURN and leaves repair to the metadata server.
+//!
+//! Use `read_pnfs_range` and `write_pnfs_at` for existing files. The clients use
+//! a separate identity for each transfer, handle recalls and return layouts
+//! before closing the file. Unsupported layouts return an error. RPCSEC_GSS
+//! providers must [select credentials per server](crate::rpcsec_gss::GssProvider::for_server).
+//!
+//! # Mapping a request across stripes
+//!
+//! With 4 KiB sparse stripes, a read starting at byte 4090 can take six bytes
+//! from the first server before switching to the next. This example uses
+//! the `protocol` feature to construct the server addresses by hand.
+//!
+//! ```
+//! # #[cfg(feature = "protocol")]
+//! # {
+//! use nfs::v4::FileHandle;
+//! use nfs::v4::pnfs::{FileDevice, FileLayout};
+//! use nfs::v4::protocol::NetAddr;
+//!
+//! let layout = FileLayout {
+//!     device_id: [0; 16],
+//!     stripe_unit: 4096,
+//!     dense: false,
+//!     commit_through_mds: false,
+//!     first_stripe_index: 0,
+//!     pattern_offset: 0,
+//!     file_handles: vec![],
+//! };
+//! let device = FileDevice {
+//!     stripe_indices: vec![0, 1],
+//!     servers: vec![
+//!         vec![NetAddr { netid: "tcp".into(), addr: "192.0.2.1.8.1".into() }],
+//!         vec![NetAddr { netid: "tcp".into(), addr: "192.0.2.2.8.1".into() }],
+//!     ],
+//! };
+//! let handle = FileHandle::new(vec![1])?;
+//! let first = layout.target(&device, &handle, 4090, 16)?;
+//! assert_eq!((first.server_index, first.length), (0, 6));
+//! let next = layout.target(&device, &handle, 4096, 10)?;
+//! assert_eq!((next.server_index, next.data_offset), (1, 4096));
+//! # }
+//! # Ok::<(), nfs::Error>(())
+//! ```
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
@@ -13,32 +68,61 @@ use super::proto::*;
 use crate::xdr::{Decode, Decoder};
 use crate::{Error, Result};
 
+pub mod block;
+mod flex;
+pub mod object;
+pub mod scsi;
+pub mod volume;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub(crate) mod volume_client;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub(crate) mod volume_io;
+pub use flex::{FlexDevice, FlexLayout, FlexStripe, FlexVersion};
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod transfer;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub(crate) use transfer::{Device, Piece};
+
 const MAX_STRIPES: usize = 4096;
 
 /// Decoded RFC 8881 file layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileLayout {
+    /// Identifier used to retrieve the device mapping with GETDEVICEINFO.
     pub device_id: DeviceId,
+    /// Number of file bytes in one stripe unit, before moving to the next stripe.
     pub stripe_unit: u32,
+    /// True when each component stores its stripes contiguously. Sparse layouts retain logical
+    /// file offsets.
     pub dense: bool,
+    /// True if data must be committed through the metadata server.
     pub commit_through_mds: bool,
+    /// Position in [`FileDevice::stripe_indices`] corresponding to the first stripe unit.
     pub first_stripe_index: u32,
+    /// Logical file offset in bytes at which the stripe pattern starts.
     pub pattern_offset: u64,
+    /// Component handles. Dense layouts use one per stripe. Sparse layouts may reuse the
+    /// metadata handle, supply one shared handle or supply one per server.
     pub file_handles: Vec<FileHandle>,
 }
 
 /// Data server address groups; members of each group are equivalent paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDevice {
+    /// Repeating stripe pattern. Each element indexes a group in [`Self::servers`].
     pub stripe_indices: Vec<u32>,
+    /// Network paths grouped by data server. Paths in one group address the same server.
     pub servers: Vec<Vec<NetAddr>>,
 }
 
 /// One contiguous piece of file I/O assigned to a data server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StripeTarget {
+    /// Index of the destination path group in [`FileDevice::servers`].
     pub server_index: usize,
+    /// Component file handle to use on the selected server.
     pub file_handle: FileHandle,
+    /// Starting byte offset in the component file, adjusted for dense striping.
     pub data_offset: u64,
     /// Maximum bytes before the next stripe boundary.
     pub length: u64,
@@ -47,6 +131,11 @@ pub struct StripeTarget {
 impl FileLayout {
     /// Validates handle cardinality and prevents dense stripes from aliasing
     /// the same component file on equivalent data-server network paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] for an empty pattern, invalid starting index,
+    /// mismatched handle count or invalid dense component mapping.
     pub fn validate_device(&self, device: &FileDevice) -> Result<()> {
         if device.stripe_indices.is_empty()
             || self.first_stripe_index as usize >= device.stripe_indices.len()
@@ -88,6 +177,12 @@ impl FileLayout {
         }
         Ok(())
     }
+    /// Decodes an NFSv4.1 files layout from a LAYOUTGET result.
+    ///
+    /// # Errors
+    ///
+    /// Rejects other layout types, zero stripe units, reserved flag bits and malformed or
+    /// oversized XDR bodies.
     pub fn decode(content: &LayoutContent) -> Result<Self> {
         if content.layout_type != LayoutType::NfsV4_1Files {
             return Err(Error::nfsv4("file layout", Status::UnknownLayoutType));
@@ -113,6 +208,15 @@ impl FileLayout {
         Ok(result)
     }
 
+    /// Maps the beginning of a logical byte range to a data server.
+    ///
+    /// Use the returned [`StripeTarget::length`] to split a request at the next stripe boundary.
+    /// Advance by the actual transfer size before mapping the next piece.
+    ///
+    /// # Errors
+    ///
+    /// Rejects offsets before the pattern, inconsistent handles and stripe indices, and missing
+    /// paths for the selected data server.
     pub fn target(
         &self,
         device: &FileDevice,
@@ -173,6 +277,12 @@ impl FileLayout {
 }
 
 impl FileDevice {
+    /// Decodes a GETDEVICEINFO address for an NFSv4.1 files layout.
+    ///
+    /// # Errors
+    ///
+    /// Rejects other layout types, empty or oversized groups, out-of-range stripe references and
+    /// malformed XDR data.
     pub fn decode(address: &DeviceAddr) -> Result<Self> {
         if address.layout_type != LayoutType::NfsV4_1Files {
             return Err(Error::nfsv4("file device", Status::UnknownLayoutType));
@@ -208,6 +318,11 @@ impl FileDevice {
 }
 
 /// Converts an RFC 5665 TCP universal address into an IPv4/IPv6 socket address.
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] for a transport other than `tcp` or `tcp6`, a
+/// mismatched IP family, invalid port octets or a zero port.
 pub fn socket_address(address: &NetAddr) -> Result<SocketAddr> {
     if !matches!(address.netid.as_str(), "tcp" | "tcp6") {
         return Err(Error::Protocol(format!(
@@ -240,8 +355,8 @@ pub fn socket_address(address: &NetAddr) -> Result<SocketAddr> {
 }
 
 /// Per-operation layout recall state; no layout or device cache outlives I/O.
-#[derive(Default)]
 pub(crate) struct RecallState {
+    pub(crate) layout_type: LayoutType,
     recalled: AtomicBool,
     recall: Mutex<Recall>,
 }
@@ -250,8 +365,27 @@ struct Recall {
     granted: Option<(FileHandle, StateId)>,
     request: Option<LayoutRecall>,
     pending_reply: bool,
+    io_errors: Vec<LayoutErrorArgs>,
+    object_report: object::Report,
+    object_delta: Option<i64>,
 }
+impl Default for RecallState {
+    fn default() -> Self {
+        Self::new(LayoutType::NfsV4_1Files)
+    }
+}
+
 impl RecallState {
+    pub(crate) fn new(layout_type: LayoutType) -> Self {
+        Self {
+            layout_type,
+            recalled: AtomicBool::new(false),
+            recall: Mutex::new(Recall {
+                object_delta: Some(0),
+                ..Recall::default()
+            }),
+        }
+    }
     pub(crate) fn register(&self, handle: &FileHandle, stateid: StateId) {
         self.recall.lock().unwrap().granted = Some((handle.clone(), stateid));
     }
@@ -264,6 +398,44 @@ impl RecallState {
             Err(Error::nfsv4("pNFS layout recalled", Status::RecallConflict))
         } else {
             Ok(())
+        }
+    }
+    #[cfg(any(feature = "blocking", feature = "tokio"))]
+    pub(crate) fn report_io_error(
+        &self,
+        piece: &Piece,
+        stateid: StateId,
+        opnum: OpCode,
+        error: &Error,
+    ) {
+        if self.layout_type != LayoutType::FlexFiles {
+            return;
+        }
+        let status = match error {
+            Error::NfsV4 { status, .. } => *status,
+            _ => Status::Io,
+        };
+        let failure = DeviceError {
+            device_id: piece.device_id,
+            status,
+            opnum,
+        };
+        let mut state = self.recall.lock().unwrap();
+        if let Some(previous) = state
+            .io_errors
+            .iter_mut()
+            .find(|report| report.errors.first() == Some(&failure))
+        {
+            let end = (piece.offset + piece.length).max(previous.offset + previous.length);
+            previous.offset = previous.offset.min(piece.offset);
+            previous.length = end - previous.offset;
+        } else if state.io_errors.len() < MAX_STRIPES {
+            state.io_errors.push(LayoutErrorArgs {
+                offset: piece.offset,
+                length: piece.length,
+                stateid,
+                errors: vec![failure],
+            });
         }
     }
     pub(crate) fn commit_stateid(&self, fallback: StateId) -> Option<StateId> {
@@ -285,7 +457,7 @@ impl RecallState {
         if recall.pending_reply {
             return None;
         }
-        let layout_return = match recall.request.as_ref() {
+        let mut layout_return = match recall.request.as_ref() {
             Some(LayoutRecall::All) => LayoutReturn::All,
             Some(LayoutRecall::Filesystem { .. }) => LayoutReturn::Fsid,
             Some(LayoutRecall::File {
@@ -305,9 +477,27 @@ impl RecallState {
                 body: Vec::new(),
             }),
         };
+        if self.layout_type == LayoutType::Osd2Objects
+            && let LayoutReturn::File(file) = &mut layout_return
+        {
+            file.body = recall.object_report.encode().ok()?;
+        }
+        if self.layout_type == LayoutType::FlexFiles
+            && let LayoutReturn::File(file) = &mut layout_return
+        {
+            // RFC 8435 ff_layoutreturn4 uses the same error fields as LAYOUTERROR.
+            let mut e = crate::xdr::Encoder::new();
+            e.write_u32(recall.io_errors.len() as u32);
+            for report in &recall.io_errors {
+                use crate::xdr::Encode;
+                report.encode(&mut e).ok()?;
+            }
+            e.write_u32(0); // No optional I/O statistics
+            file.body = e.into_bytes();
+        }
         Some(LayoutReturnArgs {
             reclaim: false,
-            layout_type: LayoutType::NfsV4_1Files,
+            layout_type: self.layout_type,
             iomode: LayoutIomode::Any,
             layout_return,
         })
@@ -321,7 +511,7 @@ impl CallbackHandler for RecallState {
         _changed: bool,
         recall: LayoutRecall,
     ) -> Status {
-        if layout_type != LayoutType::NfsV4_1Files {
+        if layout_type != self.layout_type {
             return Status::NoMatchingLayout;
         }
         let mut state = self.recall.lock().unwrap();

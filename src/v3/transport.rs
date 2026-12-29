@@ -3,6 +3,7 @@
 /// ONC RPC transport. TCP is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Transport {
+    /// Stream RPC with record framing. The same connection carries successive requests.
     #[default]
     Tcp,
     /// Datagram RPC. Transfer sizes are capped at 60 KiB, including headroom

@@ -7,6 +7,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::error::{Error, Result};
 use crate::v4::proto::*;
 
+#[derive(Clone)]
+pub(crate) struct ConnectionObserver(
+    Arc<dyn Fn(std::net::SocketAddr, std::net::SocketAddr) + Send + Sync>,
+);
+
+impl ConnectionObserver {
+    pub fn new(
+        observer: impl Fn(std::net::SocketAddr, std::net::SocketAddr) + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(observer))
+    }
+
+    pub fn notify(&self, local: std::net::SocketAddr, peer: std::net::SocketAddr) {
+        (self.0)(local, peer);
+    }
+}
+
+impl std::fmt::Debug for ConnectionObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionObserver").finish_non_exhaustive()
+    }
+}
+
 /// NFSv4.0 has independent sequence counters for each open owner.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct V40Owners {
@@ -406,6 +429,8 @@ fn operation_can_replay_after_session_recovery(operation: &Operation) -> bool {
         | Operation::GetAttr(_)
         | Operation::ReadDir { .. }
         | Operation::ReadLink
+        | Operation::GetXattr(_)
+        | Operation::ListXattrs { .. }
         | Operation::Verify(_)
         | Operation::SaveFh
         | Operation::RestoreFh
@@ -421,6 +446,8 @@ fn operation_can_replay_after_session_recovery(operation: &Operation) -> bool {
         | Operation::SetClientId(_)
         | Operation::SetClientIdConfirm(_)
         | Operation::ExchangeId(_)
+        | Operation::ExchangeIdMachineCredentials(..)
+        | Operation::ExchangeIdSsv(..)
         | Operation::CreateSession(_)
         | Operation::BackchannelCtl(_)
         | Operation::BindConnToSession(_)
@@ -458,6 +485,8 @@ fn operation_can_replay_after_session_recovery(operation: &Operation) -> bool {
         | Operation::OffloadStatus(_)
         | Operation::ReadPlus(_)
         | Operation::Seek { .. }
+        | Operation::SetXattr { .. }
+        | Operation::RemoveXattr(_)
         | Operation::Clone(_)
         | Operation::WriteSame(_)
         | Operation::Renew(_)
@@ -481,6 +510,8 @@ fn operation_can_replay_after_successful_prefix(operation: &Operation) -> bool {
         | Operation::Read { .. }
         | Operation::ReadDir { .. }
         | Operation::ReadLink
+        | Operation::GetXattr(_)
+        | Operation::ListXattrs { .. }
         | Operation::ReadPlus(_)
         | Operation::Seek { .. }
         | Operation::Verify(_)
@@ -501,6 +532,8 @@ fn operation_can_replay_after_successful_prefix(operation: &Operation) -> bool {
         | Operation::SetClientId(_)
         | Operation::SetClientIdConfirm(_)
         | Operation::ExchangeId(_)
+        | Operation::ExchangeIdMachineCredentials(..)
+        | Operation::ExchangeIdSsv(..)
         | Operation::CreateSession(_)
         | Operation::BackchannelCtl(_)
         | Operation::BindConnToSession(_)
@@ -532,6 +565,8 @@ fn operation_can_replay_after_successful_prefix(operation: &Operation) -> bool {
         | Operation::LayoutError(_)
         | Operation::LayoutStats(_)
         | Operation::OffloadCancel(_)
+        | Operation::SetXattr { .. }
+        | Operation::RemoveXattr(_)
         | Operation::Clone(_)
         | Operation::WriteSame(_)
         | Operation::Renew(_)
@@ -764,12 +799,22 @@ impl ByteRangeLock {
 
     /// Returns the NFSv4 stateid for the byte-range lock.
     /// Recovery updates this value. Do not use it after [`Self::is_lost`] is true.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a previous panic poisoned the lock protecting the shared
+    /// recovery state.
     pub fn stateid(&self) -> StateId {
         self.state.lock().unwrap().lock_stateid
     }
 
     /// Returns true when recovery has established that this lock was lost.
     /// A lost lock must not be used to protect further application work.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a previous panic poisoned the lock protecting the shared
+    /// recovery state.
     pub fn is_lost(&self) -> bool {
         self.state.lock().unwrap().lost.is_some()
     }
@@ -792,7 +837,7 @@ pub struct DirPageCursor {
 pub struct DirEntry {
     /// Entry cookie used for pagination.
     pub cookie: u64,
-    /// Entry name.
+    /// Entry name. Use [`crate::path::to_bytes`] to recover raw bytes.
     pub name: String,
     /// Parsed basic attributes returned for the entry.
     pub attributes: BasicAttributes,
@@ -808,6 +853,11 @@ impl DirEntry {
     }
 
     /// Returns the parsed basic attributes for this entry.
+    ///
+    /// # Errors
+    ///
+    /// This accessor currently returns a clone without further decoding. Errors in
+    /// wire attributes surface while reading the directory page.
     pub fn basic_attributes(&self) -> Result<BasicAttributes> {
         Ok(self.attributes.clone())
     }
@@ -939,7 +989,7 @@ pub(crate) fn path_components(path: &str) -> Result<Vec<&str>> {
         match component {
             "" | "." => {}
             ".." => return Err(Error::InvalidPath(path.to_owned())),
-            name if name.len() > NFS4_OPAQUE_LIMIT => {
+            name if crate::path::name_bytes(name)?.len() > NFS4_OPAQUE_LIMIT => {
                 return Err(Error::NameTooLong {
                     name: name.to_owned(),
                     max: NFS4_OPAQUE_LIMIT,
@@ -968,11 +1018,64 @@ pub(crate) fn named_attr_ops(
     Ok(ops)
 }
 
+pub(crate) fn xattr_key(key: &[u8]) -> Result<Vec<u8>> {
+    if key.is_empty() || key.contains(&0) {
+        return Err(Error::Protocol(
+            "empty or NUL-containing extended attribute key".into(),
+        ));
+    }
+    if key.len() > NFS4_OPAQUE_LIMIT {
+        return Err(Error::LengthOutOfRange { len: key.len() });
+    }
+    Ok(key.to_owned())
+}
+
+pub(crate) fn xattr_change(mut response: CompoundResponse) -> Result<XattrChange> {
+    response.ensure_ok()?;
+    match response.results.pop() {
+        Some(OperationResult::XattrChange {
+            change: Some(change),
+            ..
+        }) => Ok(change),
+        _ => Err(Error::Protocol(
+            "missing extended attribute change information".into(),
+        )),
+    }
+}
+
+pub(crate) fn xattr_page(
+    mut response: CompoundResponse,
+    cookie: u64,
+    max_count: u32,
+) -> Result<XattrPage> {
+    response.ensure_ok()?;
+    let Some(OperationResult::ListXattrs {
+        page: Some(page), ..
+    }) = response.results.pop()
+    else {
+        return Err(Error::Protocol("missing LISTXATTRS page".into()));
+    };
+    if !page.eof && (page.names.is_empty() || page.cookie == cookie || page.cookie == 0) {
+        return Err(Error::Protocol("LISTXATTRS failed to advance".into()));
+    }
+    let mut size = 16usize;
+    for name in &page.names {
+        if name.is_empty() || name.contains(&0) {
+            return Err(Error::Protocol("LISTXATTRS returned an invalid key".into()));
+        }
+        size += 4 + name.len().next_multiple_of(4);
+    }
+    if size > max_count as usize {
+        return Err(Error::Protocol("LISTXATTRS exceeded max_count".into()));
+    }
+    Ok(page)
+}
+
 pub(crate) fn validate_named_attr_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(Error::InvalidPath(name.to_owned()));
     }
-    if name.len() > NFS4_OPAQUE_LIMIT {
+    if crate::path::name_bytes(name)?.len() > NFS4_OPAQUE_LIMIT {
         return Err(Error::NameTooLong {
             name: name.to_owned(),
             max: NFS4_OPAQUE_LIMIT,
@@ -1029,12 +1132,49 @@ fn temporary_name() -> String {
     format!(".nfs-rs-tmp-{}-{nanos}-{counter}", std::process::id())
 }
 
-pub(crate) fn response_exchange_id(response: &CompoundResponse) -> Result<ExchangeIdResult> {
+pub(crate) fn validate_machine_credentials(
+    minor: u32,
+    auth: Option<&crate::rpcsec_gss::GssConfig>,
+) -> Result<()> {
+    use crate::rpcsec_gss::GssService;
+    if minor == 0
+        || !matches!(
+            auth.map(|g| g.service()),
+            Some(GssService::Integrity | GssService::Privacy)
+        )
+    {
+        return Err(Error::Protocol(
+            "SP4_MACH_CRED requires NFSv4.1+ and RPCSEC_GSS integrity or privacy".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn exchange_id(args: ExchangeIdArgs, protected: bool) -> Operation {
+    if protected {
+        Operation::ExchangeIdMachineCredentials(args, StateProtectOps::machine_credentials())
+    } else {
+        Operation::ExchangeId(args)
+    }
+}
+
+pub(crate) fn response_exchange_id(
+    response: &CompoundResponse,
+    protected: bool,
+) -> Result<ExchangeIdResult> {
     match response.results.first() {
         Some(OperationResult::ExchangeId {
             status,
             result: Some(result),
-        }) if status.is_ok() => Ok(result.clone()),
+        }) if status.is_ok() => match (&result.state_protection, protected) {
+            (StateProtection::None, false) => Ok(result.clone()),
+            (StateProtection::MachineCredentials(ops), true) if ops.protects_session() => {
+                Ok(result.clone())
+            }
+            _ => Err(Error::Protocol(
+                "EXCHANGE_ID did not confirm the requested state protection".into(),
+            )),
+        },
         Some(result) => Err(Error::Protocol(format!(
             "EXCHANGE_ID failed with {:?}",
             result.status()
@@ -1195,6 +1335,7 @@ pub(crate) fn response_bind_conn_to_session(
         })?
 }
 
+#[cfg(feature = "ssv")]
 pub(crate) fn response_set_ssv(response: &CompoundResponse) -> Result<SetSsvResult> {
     response
         .results
@@ -2081,6 +2222,33 @@ pub(crate) fn verifier_from_time() -> Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_credentials_reject_missing_binding_and_mode_changes() {
+        let reply = |state_protection| CompoundResponse {
+            status: Status::Ok,
+            tag: String::new(),
+            results: vec![OperationResult::ExchangeId {
+                status: Status::Ok,
+                result: Some(ExchangeIdResult {
+                    client_id: 1,
+                    sequence_id: 1,
+                    flags: 0,
+                    state_protection,
+                }),
+            }],
+        };
+        assert!(response_exchange_id(&reply(StateProtection::None), true).is_err());
+        let mut ops = StateProtectOps::machine_credentials();
+        let protected = reply(StateProtection::MachineCredentials(ops.clone()));
+        assert!(response_exchange_id(&protected, true).is_ok());
+        assert!(response_exchange_id(&protected, false).is_err());
+        ops.must_enforce = Bitmap::from_known_attrs(&[7, 40, 42, 43, 44, 57]);
+        assert!(
+            response_exchange_id(&reply(StateProtection::MachineCredentials(ops)), true).is_err()
+        );
+        assert!(validate_machine_credentials(1, None).is_err());
+    }
 
     #[test]
     fn path_components_reject_parent_components() {

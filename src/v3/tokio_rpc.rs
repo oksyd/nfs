@@ -19,6 +19,19 @@ pub(crate) enum RpcClient {
     },
 }
 impl RpcClient {
+    #[cfg(feature = "tokio-tls")]
+    pub(crate) async fn secure(
+        self,
+        tls: Option<&crate::tls::ClientConfig>,
+        program: u32,
+        version: u32,
+    ) -> Result<Self> {
+        match self {
+            Self::Tcp(rpc) => Ok(Self::Tcp(rpc.secure(tls, program, version).await?)),
+            _ if tls.is_some() => Err(Error::Protocol("RPC-with-TLS requires TCP".into())),
+            _ => Ok(self),
+        }
+    }
     pub(crate) async fn connect_with_timeout<A: ToSocketAddrs>(
         addr: A,
         auth: Auth,
@@ -32,21 +45,38 @@ impl RpcClient {
         timeout: Option<Duration>,
         transport: Transport,
     ) -> Result<Self> {
+        Self::connect_transport_with_reserved_port(addr, auth, timeout, transport, false).await
+    }
+    pub(crate) async fn connect_transport_with_reserved_port<A: ToSocketAddrs>(
+        addr: A,
+        auth: Auth,
+        timeout: Option<Duration>,
+        transport: Transport,
+        reserved_port: bool,
+    ) -> Result<Self> {
         if transport == Transport::Tcp {
+            if !reserved_port {
+                return Ok(Self::Tcp(
+                    crate::tokio_rpc::RpcClient::connect_with_timeout(addr, auth, timeout).await?,
+                ));
+            }
             return Ok(Self::Tcp(
-                crate::tokio_rpc::RpcClient::connect_with_timeout(addr, auth, timeout).await?,
+                crate::tokio_rpc::RpcClient::connect_with_reserved_port(
+                    addr,
+                    auth,
+                    timeout,
+                    reserved_port,
+                )
+                .await?,
             ));
         }
         let connect = async {
             let mut last_error = None;
             for remote in ::tokio::net::lookup_host(addr).await? {
                 let result = async {
-                    let socket = UdpSocket::bind(if remote.is_ipv4() {
-                        "0.0.0.0:0"
-                    } else {
-                        "[::]:0"
-                    })
-                    .await?;
+                    let socket = crate::socket::bind_udp(remote, reserved_port)?;
+                    socket.set_nonblocking(true)?;
+                    let socket = UdpSocket::from_std(socket)?;
                     socket.connect(remote).await?;
                     Ok::<_, std::io::Error>(socket)
                 }

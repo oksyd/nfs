@@ -34,10 +34,43 @@ impl std::fmt::Debug for CallbackServer {
 impl CallbackServer {
     /// Starts a v4.0 listener. `server_ip` restricts incoming connections to the
     /// expected NFS peer. Advertise the returned endpoint using `builder.callback`.
+    ///
+    /// # Errors
+    ///
+    /// The three addresses must have the same IP family. An unspecified
+    /// advertised IP, bind failure or worker startup failure rejects setup.
     pub fn listen(
         bind: SocketAddr,
         advertised_ip: IpAddr,
         server_ip: IpAddr,
+        handler: Arc<dyn CallbackHandler>,
+    ) -> Result<Self> {
+        Self::listen_authenticated(bind, advertised_ip, server_ip, None, handler)
+    }
+
+    /// Starts an NFSv4.0 listener accepting only RPCSEC_GSS calls authenticated
+    /// with the supplied credentials, server principal and service. Each TCP
+    /// connection negotiates its own context.
+    ///
+    /// # Errors
+    ///
+    /// Returns listener setup failures and rejects an empty server principal.
+    pub fn listen_gss(
+        bind: SocketAddr,
+        advertised_ip: IpAddr,
+        server_ip: IpAddr,
+        config: DirectGss,
+        handler: Arc<dyn CallbackHandler>,
+    ) -> Result<Self> {
+        config.validate(config.service)?;
+        Self::listen_authenticated(bind, advertised_ip, server_ip, Some(config), handler)
+    }
+
+    pub(crate) fn listen_authenticated(
+        bind: SocketAddr,
+        advertised_ip: IpAddr,
+        server_ip: IpAddr,
+        config: Option<DirectGss>,
         handler: Arc<dyn CallbackHandler>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(bind)?;
@@ -105,7 +138,19 @@ impl CallbackServer {
                                 sockets.push((id, clone));
                             }
                             let stop = thread_stop.clone();
-                            let dispatcher = dispatcher.clone();
+                            let dispatcher = match &config {
+                                Some(config) => {
+                                    let mut connection = CallbackDispatcher::new(
+                                        CALLBACK_PROGRAM,
+                                        ident,
+                                        None,
+                                        dispatcher.handler.clone(),
+                                    );
+                                    connection.channel = Some(gss::Channel::direct(config.clone()));
+                                    Arc::new(connection)
+                                }
+                                None => dispatcher.clone(),
+                            };
                             let sockets = thread_sockets.clone();
                             match std::thread::Builder::new()
                                 .name("nfs-callback".into())
@@ -149,6 +194,11 @@ impl CallbackServer {
     /// Binds a dedicated TCP connection to an existing v4.1/v4.2 session's backchannel.
     /// The session must have negotiated `CALLBACK_PROGRAM` and AUTH_SYS or AUTH_NONE.
     /// This synchronous constructor can be called via Tokio's `spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Requires minor version 1 or 2 and a positive timeout. Connection
+    /// failures and errors binding the connection to the session propagate.
     pub fn backchannel<A: ToSocketAddrs>(
         address: A,
         session: SessionId,
@@ -157,42 +207,74 @@ impl CallbackServer {
         timeout: Duration,
         handler: Arc<dyn CallbackHandler>,
     ) -> Result<Self> {
+        Self::backchannel_with_reserved_port(address, session, minor, auth, timeout, false, handler)
+    }
+
+    pub(crate) fn backchannel_with_reserved_port<A: ToSocketAddrs>(
+        address: A,
+        session: SessionId,
+        minor: u32,
+        auth: crate::AuthSys,
+        timeout: Duration,
+        reserved_port: bool,
+        handler: Arc<dyn CallbackHandler>,
+    ) -> Result<Self> {
+        Self::backchannel_authenticated(
+            address,
+            session,
+            minor,
+            Auth::sys(auth),
+            timeout,
+            reserved_port,
+            None,
+            handler,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn backchannel_authenticated<A: ToSocketAddrs>(
+        address: A,
+        session: SessionId,
+        minor: u32,
+        auth: Auth,
+        timeout: Duration,
+        reserved_port: bool,
+        reverse: Option<crate::rpcsec_gss::SharedSession>,
+        handler: Arc<dyn CallbackHandler>,
+    ) -> Result<Self> {
         if !(1..=2).contains(&minor) || timeout.is_zero() {
             return Err(Error::Protocol(
                 "backchannel requires v4.1/v4.2 and a finite timeout".into(),
             ));
         }
-        let addresses = address.to_socket_addrs()?;
-        let mut last = None;
-        let mut connection = None;
-        for addr in addresses {
-            match TcpStream::connect_timeout(&addr, timeout) {
-                Ok(stream) => {
-                    connection = Some(stream);
-                    break;
-                }
-                Err(err) => last = Some(err),
-            }
-        }
-        let mut stream = connection.ok_or_else(|| {
-            Error::Io(last.unwrap_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
-                    "no NFS callback peer addresses",
-                )
-            }))
-        })?;
+        let mut stream = crate::rpc::connect_tcp_stream(address, Some(timeout), reserved_port)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_millis(100)))?;
         stream.set_write_timeout(Some(timeout))?;
-        let dispatcher = Arc::new(CallbackDispatcher::new(
-            CALLBACK_PROGRAM,
-            0,
-            Some(session),
-            handler,
-        ));
+        let mut dispatcher = CallbackDispatcher::new(CALLBACK_PROGRAM, 0, Some(session), handler);
+        dispatcher.channel = reverse.map(gss::Channel::Reverse);
+        let dispatcher = Arc::new(dispatcher);
         let stop = Arc::new(AtomicBool::new(false));
-        let xid = crate::rpc::default_stamp();
+        let mut xid = crate::rpc::default_stamp();
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::Protocol("callback timeout overflow".into()))?;
+        let mut gss = if let Auth::Gss(config) = &auth {
+            let mut negotiation =
+                crate::rpcsec_gss::GssNegotiation::new(config, NFS4_PROGRAM, NFS4_VERSION)?;
+            loop {
+                xid = xid.wrapping_add(1);
+                write_record(&mut stream, &negotiation.request(xid)?)?;
+                let reply = read_record(&mut stream, &stop, Some(deadline))?;
+                if negotiation.accept(xid, &reply)? {
+                    break;
+                }
+            }
+            Some(negotiation.finish())
+        } else {
+            None
+        };
+        xid = xid.wrapping_add(1);
         let args = CompoundArgs {
             tag: "bind-backchannel".into(),
             minor_version: minor,
@@ -202,22 +284,27 @@ impl CallbackServer {
                 use_conn_in_rdma_mode: false,
             })],
         };
-        write_record(
-            &mut stream,
-            &encode_call(xid, NFS4_PROGRAM, NFS4_VERSION, 1, &Auth::sys(auth), &args)?,
-        )?;
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| Error::Protocol("callback timeout overflow".into()))?;
+        let request = match &mut gss {
+            Some(gss) => gss.encode(xid, 1, &args)?,
+            None => encode_call(xid, NFS4_PROGRAM, NFS4_VERSION, 1, &auth, &args)?,
+        };
+        write_record(&mut stream, &request)?;
         loop {
             let record = read_record(&mut stream, &stop, Some(deadline))?;
             if record.get(4..8) == Some(&0u32.to_be_bytes()) {
                 let _serial = dispatcher.send_lock.lock().unwrap();
-                write_record(&mut stream, &dispatcher.dispatch(&record)?)?;
+                let reply = dispatcher.dispatch(&record)?;
+                if reply.is_empty() {
+                    continue;
+                }
+                write_record(&mut stream, &reply)?;
                 dispatcher.reply_sent();
                 continue;
             }
-            let payload = decode_reply(xid, &record)?;
+            let payload = match &mut gss {
+                Some(gss) => gss.decode(xid, &record)?,
+                None => decode_reply(xid, &record)?,
+            };
             let mut d = Decoder::new(&payload);
             let response = CompoundResponse::decode(&mut d)?;
             d.finish()?;
@@ -240,6 +327,27 @@ impl CallbackServer {
                 ));
             }
             break;
+        }
+        // The authenticated BIND is complete. Callbacks use their separately
+        // negotiated security flavors, so release this short-lived GSS context.
+        if let Some(mut gss) = gss {
+            xid = xid.wrapping_add(1);
+            write_record(&mut stream, &gss.destroy(xid)?)?;
+            loop {
+                let record = read_record(&mut stream, &stop, Some(deadline))?;
+                if record.get(4..8) == Some(&0u32.to_be_bytes()) {
+                    let _serial = dispatcher.send_lock.lock().unwrap();
+                    let reply = dispatcher.dispatch(&record)?;
+                    if reply.is_empty() {
+                        continue;
+                    }
+                    write_record(&mut stream, &reply)?;
+                    dispatcher.reply_sent();
+                    continue;
+                }
+                gss.decode_destroy(xid, &record)?;
+                break;
+            }
         }
         let sockets = Arc::new(Mutex::new(vec![(0, stream.try_clone()?)]));
         let failed = Arc::new(AtomicBool::new(false));
@@ -269,12 +377,17 @@ impl CallbackServer {
         })
     }
 
+    /// Returns the callback program and address advertised for NFSv4.0. A session backchannel
+    /// uses its existing connection and has an empty address.
     pub fn endpoint(&self) -> &CallbackClient {
         &self.endpoint
     }
+    /// Returns the NFSv4.0 callback identifier, or zero for a session backchannel.
     pub fn ident(&self) -> u32 {
         self.ident
     }
+    /// Reports an unexpected listener or backchannel worker failure. Cached delegations need
+    /// revalidation if callbacks can no longer be serviced.
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
@@ -300,7 +413,11 @@ fn serve(mut stream: TcpStream, dispatcher: &CallbackDispatcher, stop: &AtomicBo
     while !stop.load(Ordering::Acquire) {
         let record = read_record(&mut stream, stop, None)?;
         let _serial = dispatcher.send_lock.lock().unwrap();
-        write_record(&mut stream, &dispatcher.dispatch(&record)?)?;
+        let reply = dispatcher.dispatch(&record)?;
+        if reply.is_empty() {
+            continue;
+        }
+        write_record(&mut stream, &reply)?;
         dispatcher.reply_sent();
     }
     Ok(())

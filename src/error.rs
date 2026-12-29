@@ -9,6 +9,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// methods such as [`Error::is_not_found`], [`Error::is_retryable`], and
 /// [`Error::is_permission_denied`] are usually the best way to branch on common
 /// operational conditions across NFS versions.
+///
+/// ```
+/// use nfs::{Error, v3::NfsStatus};
+///
+/// let error = Error::Nfs { procedure: "LOOKUP", status: NfsStatus::NoEnt };
+/// assert!(error.is_not_found());
+/// assert!(!error.is_permission_denied());
+/// ```
 #[derive(Debug)]
 pub enum Error {
     /// Local I/O error while connecting or reading/writing an RPC stream.
@@ -87,25 +95,28 @@ pub enum Error {
         /// Maximum configured length.
         max: usize,
     },
-    /// Portmapper did not return a TCP port for the requested program.
+    /// Portmapper has no registration for this program, version and transport.
     PortUnavailable {
         /// RPC program number.
         program: u32,
         /// RPC program version.
         version: u32,
     },
-    /// NFSv3 MOUNT service returned an error status.
+    /// MOUNT service returned an error status.
     Mount {
         /// MOUNT protocol status.
         status: crate::v3::MountStatus,
     },
     /// NLMv4 locking operation returned an error status.
-    Nlm { status: crate::v3::NlmStatus },
-    /// NFSv3 operation returned an error status.
+    Nlm {
+        /// Lock manager reply, including contention and recovery failures.
+        status: crate::v3::NlmStatus,
+    },
+    /// NFSv2/v3 operation returned an error status.
     Nfs {
-        /// NFSv3 procedure name.
+        /// NFSv2/v3 procedure name.
         procedure: &'static str,
-        /// NFSv3 status.
+        /// NFSv2/v3 status.
         status: crate::v3::NfsStatus,
     },
     /// NFSv4 operation returned an error status.
@@ -119,6 +130,20 @@ pub enum Error {
 
 impl Error {
     /// Returns true when a request may have executed despite returning an error.
+    ///
+    /// A lost reply to an append can leave data on the server. Inspect the
+    /// resulting file before deciding whether to repeat the operation.
+    ///
+    /// ```
+    /// use nfs::Error;
+    /// use std::io::ErrorKind;
+    ///
+    /// let timeout = Error::Io(ErrorKind::TimedOut.into());
+    /// assert!(timeout.is_retryable());
+    /// let interrupted = Error::OutcomeUnknown(Box::new(timeout));
+    /// assert!(interrupted.is_outcome_unknown());
+    /// assert!(!interrupted.is_retryable());
+    /// ```
     pub fn is_outcome_unknown(&self) -> bool {
         match self {
             Self::OutcomeUnknown(_) => true,
@@ -153,7 +178,7 @@ impl Error {
         }
     }
 
-    /// Returns true for missing paths across local I/O, NFSv3, and NFSv4.
+    /// Returns true for missing paths across local I/O, NFSv2/v3, and NFSv4.
     pub fn is_not_found(&self) -> bool {
         match self {
             Self::Cleanup { primary, .. } => primary.is_not_found(),
@@ -173,7 +198,7 @@ impl Error {
         }
     }
 
-    /// Returns true for permission errors across MOUNT, NFSv3, and NFSv4.
+    /// Returns true for permission errors across MOUNT, NFSv2/v3, and NFSv4.
     pub fn is_permission_denied(&self) -> bool {
         match self {
             Self::Cleanup { primary, .. } => primary.is_permission_denied(),

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub(crate) enum RpcClient {
     Tcp(crate::rpc::RpcClient),
+    #[cfg(feature = "rdma")]
+    Rdma(Box<crate::rdma::Client>),
     Udp {
         socket: UdpSocket,
         auth: Auth,
@@ -19,6 +21,19 @@ pub(crate) enum RpcClient {
     },
 }
 impl RpcClient {
+    #[cfg(feature = "tls")]
+    pub(crate) fn secure(
+        self,
+        tls: Option<&crate::tls::ClientConfig>,
+        program: u32,
+        version: u32,
+    ) -> Result<Self> {
+        match self {
+            Self::Tcp(rpc) => Ok(Self::Tcp(rpc.secure(tls, program, version)?)),
+            _ if tls.is_some() => Err(Error::Protocol("RPC-with-TLS requires TCP".into())),
+            _ => Ok(self),
+        }
+    }
     pub(crate) fn connect_with_timeout<A: ToSocketAddrs>(
         addr: A,
         auth: Auth,
@@ -32,19 +47,34 @@ impl RpcClient {
         timeout: Option<Duration>,
         transport: Transport,
     ) -> Result<Self> {
+        Self::connect_transport_with_reserved_port(addr, auth, timeout, transport, false)
+    }
+    pub(crate) fn connect_transport_with_reserved_port<A: ToSocketAddrs>(
+        addr: A,
+        auth: Auth,
+        timeout: Option<Duration>,
+        transport: Transport,
+        reserved_port: bool,
+    ) -> Result<Self> {
         if transport == Transport::Tcp {
-            return Ok(Self::Tcp(crate::rpc::RpcClient::connect_with_timeout(
-                addr, auth, timeout,
-            )?));
+            if !reserved_port {
+                return Ok(Self::Tcp(crate::rpc::RpcClient::connect_with_timeout(
+                    addr, auth, timeout,
+                )?));
+            }
+            return Ok(Self::Tcp(
+                crate::rpc::RpcClient::connect_with_reserved_port(
+                    addr,
+                    auth,
+                    timeout,
+                    reserved_port,
+                )?,
+            ));
         }
         let mut last_error = None;
         for remote in addr.to_socket_addrs()? {
             let result = (|| -> std::io::Result<UdpSocket> {
-                let socket = UdpSocket::bind(if remote.is_ipv4() {
-                    "0.0.0.0:0"
-                } else {
-                    "[::]:0"
-                })?;
+                let socket = crate::socket::bind_udp(remote, reserved_port)?;
                 socket.connect(remote)?;
                 socket.set_read_timeout(timeout)?;
                 socket.set_write_timeout(timeout)?;
@@ -75,6 +105,8 @@ impl RpcClient {
     pub(crate) fn set_timeout(&self, timeout: Option<Duration>) -> Result<()> {
         match self {
             Self::Tcp(rpc) => rpc.set_timeout(timeout),
+            #[cfg(feature = "rdma")]
+            Self::Rdma(rpc) => rpc.set_timeout(timeout),
             Self::Udp { socket, .. } => {
                 socket.set_read_timeout(timeout)?;
                 socket.set_write_timeout(timeout)?;
@@ -85,6 +117,8 @@ impl RpcClient {
     pub(crate) fn set_max_record_size(&mut self, max: usize) -> Result<()> {
         match self {
             Self::Tcp(rpc) => rpc.set_max_record_size(max),
+            #[cfg(feature = "rdma")]
+            Self::Rdma(rpc) => rpc.set_max_record_size(max),
             Self::Udp {
                 max_record_size, ..
             } => {
@@ -101,6 +135,10 @@ impl RpcClient {
         procedure: u32,
         args: &T,
     ) -> Result<Vec<u8>> {
+        #[cfg(feature = "rdma")]
+        if let Self::Rdma(rpc) = self {
+            return rpc.call(program, version, procedure, args);
+        }
         let Self::Udp {
             socket,
             auth,
@@ -149,6 +187,8 @@ impl RpcClient {
     pub(crate) fn destroy_gss_context(&mut self) -> Result<()> {
         match self {
             Self::Tcp(rpc) => rpc.destroy_gss_context(),
+            #[cfg(feature = "rdma")]
+            Self::Rdma(rpc) => rpc.destroy_gss_context(),
             Self::Udp {
                 socket,
                 xid,

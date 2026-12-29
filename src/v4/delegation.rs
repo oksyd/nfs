@@ -1,22 +1,41 @@
-//! Managed read delegations with independent callback and return workers.
+//! Managed file delegations with independent callback and return workers.
 //!
 //! Enable `ClientBuilder::managed_delegations(true)` to keep read delegations.
-//! File data is still read from the server; this module does not cache data.
-//! Write delegations are returned immediately because there is no dirty-data
-//! cache implementing the write-delegation CB_GETATTR contract.
+//! Ordinary reads still fetch data from the server. For explicit write-back,
+//! call `request_write_delegation` and use [`WriteDelegation::write_at`].
+//! Unsolicited write delegations from ordinary OPENs are returned immediately.
+//!
+//! A server can decline a request even when it supports delegations.
+//! Handle `Ok(None)` as an ordinary read without a grant.
+//!
+//! ```no_run
+//! # #[cfg(feature = "blocking")]
+//! # {
+//! let mut client = nfs::v4::blocking::Client::builder("files.example.com")
+//!     .managed_delegations(true)
+//!     .connect()?;
+//! if let Some(grant) = client.request_read_delegation("/export/hello.txt")? {
+//!     client.return_managed_delegation(grant)?;
+//! }
+//! client.shutdown()?;
+//! # }
+//! # Ok::<(), nfs::Error>(())
+//! ```
+mod writeback;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
+pub use writeback::WriteDelegation;
 
 use super::callback::{CALLBACK_PROGRAM, CallbackHandler, CallbackServer};
 use super::client::{
     response_create_session, response_exchange_id, validate_compound_response_shape,
 };
 use super::proto::*;
-use crate::rpc::{Auth, AuthSys, RpcClient};
+use crate::rpc::{Auth, RpcClient};
 use crate::xdr::{Decode, Decoder};
 use crate::{Error, Result};
 
@@ -30,6 +49,7 @@ struct Grant {
     stateid: StateId,
     status: AtomicU8,
     recalled: AtomicBool,
+    cache: Mutex<Option<writeback::Cache>>,
 }
 
 /// A read delegation managed by the originating client.
@@ -50,17 +70,24 @@ impl ManagedDelegation {
             && !self.is_recalled()
             && !self.failed.load(Ordering::Acquire)
     }
+    /// Returns true once a recall or explicit return has been requested,
+    /// even while the return is still pending.
     pub fn is_recalled(&self) -> bool {
         self.grant.recalled.load(Ordering::Acquire)
     }
+    /// Reports whether the delegation has been returned to the server.
     pub fn is_returned(&self) -> bool {
         self.grant.status.load(Ordering::Acquire) == RETURNED
     }
+    /// Reports a lost grant or a failed control path while the grant was active. Discard data
+    /// whose validity depended on this delegation.
     pub fn is_lost(&self) -> bool {
         self.grant.status.load(Ordering::Acquire) == LOST
             || (self.grant.status.load(Ordering::Acquire) == ACTIVE
                 && self.failed.load(Ordering::Acquire))
     }
+    /// Returns the original delegation state ID. The ID remains available for diagnostics after
+    /// the grant becomes invalid.
     pub fn stateid(&self) -> StateId {
         self.grant.stateid
     }
@@ -69,6 +96,12 @@ impl ManagedDelegation {
     ///
     /// This is a blocking operation; asynchronous callers can use
     /// `Client::return_managed_delegation` or `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worker stops, the deadline expires or the
+    /// server rejects the return. Stop using the delegation as soon as the
+    /// return is requested, even if the acknowledgement is lost.
     pub fn return_now(&self) -> Result<()> {
         let (sent, received) = mpsc::channel();
         self.grant.recalled.store(true, Ordering::Release);
@@ -85,7 +118,13 @@ impl ManagedDelegation {
 
 #[derive(Debug)]
 enum Command {
+    Flush(Arc<Grant>, mpsc::Sender<Result<()>>),
     Return(Arc<Grant>, Option<mpsc::Sender<Result<()>>>),
+    VerifyOffload(
+        FileHandle,
+        StateId,
+        mpsc::Sender<Result<OffloadStatusResult>>,
+    ),
     Stop(mpsc::Sender<Result<()>>),
 }
 
@@ -95,6 +134,31 @@ pub(crate) struct Registry {
     commands: mpsc::Sender<Command>,
     failed: Arc<AtomicBool>,
     timeout: Duration,
+    offloads: Mutex<Offloads>,
+    verify_offloads: AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct Offloads {
+    preparing: HashMap<Vec<u8>, usize>,
+    active: HashMap<[u8; 12], (FileHandle, StateId)>,
+    completed: HashMap<[u8; 12], (FileHandle, StateId, OffloadStatusResult)>,
+}
+pub(crate) struct PreparingOffload {
+    registry: Arc<Registry>,
+    handle: FileHandle,
+}
+impl Drop for PreparingOffload {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.registry.offloads.lock()
+            && let Some(count) = tasks.preparing.get_mut(self.handle.as_bytes())
+        {
+            *count -= 1;
+            if *count == 0 {
+                tasks.preparing.remove(self.handle.as_bytes());
+            }
+        }
+    }
 }
 impl Registry {
     fn grant(&self, handle: &FileHandle, stateid: StateId) -> Arc<Grant> {
@@ -107,6 +171,7 @@ impl Registry {
                     stateid,
                     status: AtomicU8::new(ACTIVE),
                     recalled: AtomicBool::new(false),
+                    cache: Mutex::new(None),
                 })
             })
             .clone()
@@ -137,6 +202,92 @@ impl Registry {
     }
 }
 impl CallbackHandler for Registry {
+    fn getattr(
+        &self,
+        handle: &FileHandle,
+        requested: &Bitmap,
+    ) -> std::result::Result<Fattr, Status> {
+        self.cached_attributes(handle, requested)
+    }
+
+    fn offload(
+        &self,
+        handle: &FileHandle,
+        stateid: StateId,
+        result: OffloadStatusResult,
+    ) -> Status {
+        let Ok(mut tasks) = self.offloads.lock() else {
+            return Status::ServerFault;
+        };
+        if let Some((known_handle, known_state, previous)) = tasks.completed.get(&stateid.other) {
+            return if known_handle == handle && *known_state == stateid && *previous == result {
+                Status::Ok
+            } else {
+                Status::BadStateId
+            };
+        }
+        let known = tasks.active.get(&stateid.other);
+        if known.is_some_and(|(h, s)| h != handle || *s != stateid)
+            || (known.is_none() && !tasks.preparing.contains_key(handle.as_bytes()))
+        {
+            return Status::BadStateId;
+        }
+        if self.verify_offloads.load(Ordering::Acquire) {
+            // A callback is only a notification. Verify its completion through
+            // the independently authenticated forechannel before acknowledging
+            // it (the server may release task state immediately after our ACK).
+            drop(tasks);
+            let (send, receive) = mpsc::channel();
+            if self
+                .commands
+                .send(Command::VerifyOffload(handle.clone(), stateid, send))
+                .is_err()
+            {
+                return Status::Delay;
+            }
+            match receive.recv_timeout(self.timeout.saturating_mul(2)) {
+                Ok(Ok(verified)) if verified == result && verified.complete.is_some() => {}
+                Ok(Ok(_)) => return Status::BadStateId,
+                Ok(Err(Error::NfsV4 {
+                    status: Status::BadStateId,
+                    ..
+                })) => {
+                    // Foreground cancellation can retire the task while its
+                    // completion notification is already in flight.
+                    return Status::BadStateId;
+                }
+                _ => return Status::Delay,
+            }
+            tasks = match self.offloads.lock() {
+                Ok(tasks) => tasks,
+                Err(_) => return Status::ServerFault,
+            };
+            if !tasks
+                .active
+                .get(&stateid.other)
+                .is_some_and(|(h, s)| h == handle && *s == stateid)
+                && !tasks.preparing.contains_key(handle.as_bytes())
+            {
+                return Status::BadStateId;
+            }
+        }
+        if tasks.completed.len() >= 512 {
+            let obsolete = tasks
+                .completed
+                .keys()
+                .find(|key| !tasks.active.contains_key(*key))
+                .copied();
+            if let Some(key) = obsolete {
+                tasks.completed.remove(&key);
+            } else {
+                return Status::Resource;
+            }
+        }
+        tasks
+            .completed
+            .insert(stateid.other, (handle.clone(), stateid, result));
+        Status::Ok
+    }
     fn recall(&self, handle: &FileHandle, stateid: StateId, _truncate: bool) -> Status {
         // A recall can race the OPEN reply being decoded. Keep its state so
         // registering that OPEN later cannot resurrect a returned delegation.
@@ -163,6 +314,7 @@ impl CallbackHandler for Registry {
 }
 
 pub(crate) struct Setup {
+    pub reverse: Option<crate::rpcsec_gss::SharedSession>,
     registry: Arc<Registry>,
     receiver: mpsc::Receiver<Command>,
     listener: Option<CallbackServer>,
@@ -175,6 +327,7 @@ impl Setup {
         local: SocketAddr,
         peer: SocketAddr,
         timeout: Duration,
+        direct: Option<super::callback::DirectGss>,
     ) -> Result<Self> {
         let (commands, receiver) = mpsc::channel();
         let registry = Arc::new(Registry {
@@ -182,16 +335,19 @@ impl Setup {
             commands,
             failed: Arc::new(AtomicBool::new(false)),
             timeout,
+            offloads: Mutex::new(Offloads::default()),
+            verify_offloads: AtomicBool::new(false),
         });
         let listener = if minor == 0 {
             let any = match local.ip() {
                 IpAddr::V4(_) => "0.0.0.0:0",
                 IpAddr::V6(_) => "[::]:0",
             };
-            Some(CallbackServer::listen(
+            Some(CallbackServer::listen_authenticated(
                 any.parse().unwrap(),
                 local.ip(),
                 peer.ip(),
+                direct,
                 registry.clone(),
             )?)
         } else {
@@ -211,6 +367,7 @@ impl Setup {
             ),
         };
         Ok(Self {
+            reverse: None,
             registry,
             receiver,
             listener,
@@ -223,13 +380,14 @@ impl Setup {
 pub(crate) struct ControlConfig {
     pub address: SocketAddr,
     pub auth: Auth,
-    pub callback_auth: AuthSys,
     pub timeout: Duration,
+    pub reserved_port: bool,
     pub client_id: u64,
     pub minor: u32,
     pub main_session: SessionId,
     pub owner: ClientOwner,
     pub exchange_flags: u32,
+    pub machine_credentials: bool,
 }
 
 #[derive(Debug)]
@@ -239,17 +397,82 @@ pub(crate) struct Runtime {
     worker: Option<JoinHandle<()>>,
 }
 impl Runtime {
+    pub fn prepare_offload(&self, handle: &FileHandle) -> Result<PreparingOffload> {
+        let mut tasks = self
+            .registry
+            .offloads
+            .lock()
+            .map_err(|_| Error::Protocol("copy completion registry poisoned".into()))?;
+        if tasks.active.len() >= 256 {
+            return Err(Error::Protocol("too many client copy tasks".into()));
+        }
+        *tasks
+            .preparing
+            .entry(handle.as_bytes().to_vec())
+            .or_default() += 1;
+        Ok(PreparingOffload {
+            registry: self.registry.clone(),
+            handle: handle.clone(),
+        })
+    }
+    pub fn register_offload(&self, handle: &FileHandle, stateid: StateId) -> Result<()> {
+        let mut tasks = self
+            .registry
+            .offloads
+            .lock()
+            .map_err(|_| Error::Protocol("copy completion registry poisoned".into()))?;
+        if tasks
+            .active
+            .get(&stateid.other)
+            .is_some_and(|(h, s)| h != handle || *s != stateid)
+            || tasks
+                .completed
+                .get(&stateid.other)
+                .is_some_and(|(h, s, _)| h != handle || *s != stateid)
+        {
+            return Err(Error::Protocol("server reused a live COPY stateid".into()));
+        }
+        tasks
+            .active
+            .insert(stateid.other, (handle.clone(), stateid));
+        Ok(())
+    }
+    pub fn offload_result(
+        &self,
+        handle: &FileHandle,
+        stateid: StateId,
+    ) -> Option<OffloadStatusResult> {
+        self.registry
+            .offloads
+            .lock()
+            .ok()?
+            .completed
+            .get(&stateid.other)
+            .filter(|(h, s, _)| h == handle && *s == stateid)
+            .map(|(_, _, result)| *result)
+    }
+    pub fn finish_offload(&self, stateid: StateId) {
+        if let Ok(mut tasks) = self.registry.offloads.lock() {
+            tasks.active.remove(&stateid.other);
+        }
+    }
     pub fn start(setup: Setup, config: ControlConfig) -> Result<Self> {
         let mut control = Control::connect(&config)?;
+        setup
+            .registry
+            .verify_offloads
+            .store(true, Ordering::Release);
         let callback = if config.minor == 0 {
             setup.listener
         } else {
-            Some(CallbackServer::backchannel(
+            Some(CallbackServer::backchannel_authenticated(
                 config.address,
                 config.main_session,
                 config.minor,
-                config.callback_auth,
+                config.auth.clone(),
                 config.timeout,
+                config.reserved_port,
+                setup.reverse,
                 setup.registry.clone(),
             )?)
         };
@@ -268,6 +491,14 @@ impl Runtime {
                         registry.invalidate();
                     }
                     match receiver.recv_timeout(Duration::from_secs(1)) {
+                        Ok(Command::Flush(grant, done)) => {
+                            let result = control.flush_grant(&grant);
+                            if result.is_err() && grant.status.load(Ordering::Acquire) == ACTIVE {
+                                grant.status.store(LOST, Ordering::Release);
+                                registry.failed.store(true, Ordering::Release);
+                            }
+                            let _ = done.send(result);
+                        }
                         Ok(Command::Return(grant, done)) => {
                             let result = control.return_grant(&grant);
                             if result.is_err() {
@@ -276,6 +507,9 @@ impl Runtime {
                             if let Some(done) = done {
                                 let _ = done.send(result);
                             }
+                        }
+                        Ok(Command::VerifyOffload(handle, stateid, done)) => {
+                            let _ = done.send(control.offload_status(handle, stateid));
                         }
                         Ok(Command::Stop(done)) => {
                             let mut outcome = Ok(());
@@ -321,6 +555,20 @@ impl Runtime {
     }
     /// Returns true if this runtime took responsibility for returning the grant.
     pub fn retain(&self, handle: &FileHandle, delegation: &OpenDelegation) -> bool {
+        if let OpenDelegation::Write(write) = delegation {
+            // A repeated OPEN can report an existing, explicitly managed
+            // grant. Never bypass the write-back worker on its return.
+            let managed = self.registry.snapshot().into_iter().any(|grant| {
+                grant.handle == *handle
+                    && grant.stateid.other == write.stateid.other
+                    && grant.status.load(Ordering::Acquire) == ACTIVE
+                    && grant.cache.lock().is_ok_and(|cache| cache.is_some())
+            });
+            if managed && write.recall {
+                self.registry.recall(handle, write.stateid, false);
+            }
+            return managed;
+        }
         let OpenDelegation::Read(read) = delegation else {
             return false;
         };
@@ -337,7 +585,12 @@ impl Runtime {
         self.registry
             .snapshot()
             .into_iter()
-            .find(|grant| grant.handle == *handle && grant.status.load(Ordering::Acquire) == ACTIVE)
+            .find(|grant| {
+                grant.handle == *handle
+                    && grant.status.load(Ordering::Acquire) == ACTIVE
+                    && !grant.recalled.load(Ordering::Acquire)
+                    && grant.cache.lock().is_ok_and(|cache| cache.is_none())
+            })
             .map(|grant| self.registry.token(grant))
     }
     pub fn stop(&mut self) -> Result<()> {
@@ -387,14 +640,16 @@ struct Control {
     client_id: u64,
     session: SessionId,
     sequence: u32,
+    write_limit: usize,
     closed: bool,
 }
 impl Control {
     fn connect(config: &ControlConfig) -> Result<Self> {
-        let rpc = RpcClient::connect_with_timeout(
+        let rpc = RpcClient::connect_with_reserved_port(
             config.address,
             config.auth.clone(),
             Some(config.timeout),
+            config.reserved_port,
         )?;
         let mut control = Self {
             rpc,
@@ -402,14 +657,18 @@ impl Control {
             client_id: config.client_id,
             session: [0; 16],
             sequence: 1,
+            write_limit: 128 * 1024,
             closed: false,
         };
         if config.minor != 0 {
-            let exchange = control.raw(vec![Operation::ExchangeId(ExchangeIdArgs {
-                client_owner: config.owner.clone(),
-                flags: config.exchange_flags,
-            })])?;
-            let exchange = response_exchange_id(&exchange)?;
+            let exchange = control.raw(vec![super::client::exchange_id(
+                ExchangeIdArgs {
+                    client_owner: config.owner.clone(),
+                    flags: config.exchange_flags,
+                },
+                config.machine_credentials,
+            )])?;
+            let exchange = response_exchange_id(&exchange, config.machine_credentials)?;
             if exchange.client_id != config.client_id {
                 return Err(Error::nfsv4("EXCHANGE_ID", Status::StaleClientId));
             }
@@ -422,7 +681,13 @@ impl Control {
                 callback_program: 0,
                 callback_sec_parms: Vec::new(),
             })])?;
-            control.session = response_create_session(&session)?.session_id;
+            let session = response_create_session(&session)?;
+            control.session = session.session_id;
+            control.write_limit = control
+                .write_limit
+                .min(super::client::session_payload_limit(
+                    session.fore_channel_attrs.max_request_size,
+                ) as usize);
         }
         Ok(control)
     }
@@ -451,7 +716,7 @@ impl Control {
         }
         Ok(response)
     }
-    fn request(&mut self, mut operations: Vec<Operation>) -> Result<()> {
+    fn call(&mut self, mut operations: Vec<Operation>) -> Result<CompoundResponse> {
         if self.minor != 0 {
             operations.insert(
                 0,
@@ -464,13 +729,34 @@ impl Control {
                 }),
             );
         }
-        self.raw(operations).map(|_| ())
+        self.raw(operations)
+    }
+    fn request(&mut self, operations: Vec<Operation>) -> Result<()> {
+        self.call(operations).map(|_| ())
+    }
+    fn offload_status(&mut self, handle: FileHandle, id: StateId) -> Result<OffloadStatusResult> {
+        let response = self.call(vec![Operation::PutFh(handle), Operation::OffloadStatus(id)])?;
+        super::client::response_offload_status(&response)
     }
     fn return_grant(&mut self, grant: &Grant) -> Result<()> {
-        if grant.status.load(Ordering::Acquire) != ACTIVE {
-            return Ok(());
+        match grant.status.load(Ordering::Acquire) {
+            RETURNED => return Ok(()),
+            LOST if grant
+                .cache
+                .lock()
+                .map_err(|_| Error::Protocol("write cache poisoned".into()))?
+                .is_some() =>
+            {
+                return Err(Error::Protocol("write delegation lost".into()));
+            }
+            LOST => return Ok(()),
+            _ => {}
         }
         grant.recalled.store(true, Ordering::Release);
+        if let Err(error) = self.flush_grant(grant) {
+            grant.status.store(LOST, Ordering::Release);
+            return Err(error);
+        }
         let outcome = self.request(vec![
             Operation::PutFh(grant.handle.clone()),
             Operation::DelegReturn(grant.stateid),
@@ -518,7 +804,158 @@ impl Drop for Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::AuthSys;
     use crate::v4::v40_tests::{Peer, Step, fh, state};
+
+    #[test]
+    fn copy_completion_binds_handle_and_state_and_accepts_reply_race() {
+        let setup = Setup::prepare(
+            2,
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+            Duration::from_secs(1),
+            None,
+        )
+        .unwrap();
+        let registry = &setup.registry;
+        let id = state(7);
+        let result = OffloadStatusResult {
+            count: 71,
+            complete: Some(Status::Ok),
+        };
+        let wrong = FileHandle::new(vec![99]).unwrap();
+        assert_eq!(registry.offload(&fh(), id, result), Status::BadStateId);
+        registry
+            .offloads
+            .lock()
+            .unwrap()
+            .preparing
+            .insert(fh().as_bytes().to_vec(), 1);
+        // A legitimate completion can precede the COPY reply/stateid registration.
+        assert_eq!(registry.offload(&fh(), id, result), Status::Ok);
+        assert_eq!(registry.offload(&fh(), id, result), Status::Ok);
+        assert_eq!(registry.offload(&wrong, id, result), Status::BadStateId);
+        assert_eq!(
+            registry.offload(
+                &fh(),
+                StateId {
+                    seqid: id.seqid + 1,
+                    ..id
+                },
+                result
+            ),
+            Status::BadStateId
+        );
+        assert_eq!(
+            registry.offload(
+                &fh(),
+                id,
+                OffloadStatusResult {
+                    count: 72,
+                    ..result
+                }
+            ),
+            Status::BadStateId
+        );
+        let mut tasks = registry.offloads.lock().unwrap();
+        tasks.preparing.clear();
+        tasks.active.insert(id.other, (fh(), id));
+        assert_eq!(tasks.completed.get(&id.other).unwrap().2, result);
+        drop(tasks);
+        assert_eq!(
+            registry.offload(&fh(), state(8), result),
+            Status::BadStateId
+        );
+    }
+
+    #[test]
+    fn callback_ack_requires_authenticated_status_and_duplicate_uses_verified_cache() {
+        let setup = Setup::prepare(
+            2,
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+            Duration::from_secs(1),
+            None,
+        )
+        .unwrap();
+        setup
+            .registry
+            .verify_offloads
+            .store(true, Ordering::Release);
+        setup
+            .registry
+            .offloads
+            .lock()
+            .unwrap()
+            .preparing
+            .insert(fh().as_bytes().to_vec(), 1);
+        let registry = setup.registry.clone();
+        let id = state(7);
+        let reported = OffloadStatusResult {
+            count: 12,
+            complete: Some(Status::Ok),
+        };
+        let worker = std::thread::spawn(move || {
+            // Failed verification must not cache or acknowledge the callback.
+            let Command::VerifyOffload(handle, seen, done) = setup.receiver.recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(handle, fh());
+            assert_eq!(seen, id);
+            done.send(Err(Error::nfsv4("OFFLOAD_STATUS", Status::BadStateId)))
+                .unwrap();
+            let Command::VerifyOffload(_, _, done) = setup.receiver.recv().unwrap() else {
+                panic!()
+            };
+            done.send(Ok(OffloadStatusResult {
+                count: 11,
+                ..reported
+            }))
+            .unwrap();
+            let Command::VerifyOffload(_, _, done) = setup.receiver.recv().unwrap() else {
+                panic!()
+            };
+            done.send(Ok(reported)).unwrap();
+        });
+        assert_eq!(registry.offload(&fh(), id, reported), Status::BadStateId);
+        assert!(registry.offloads.lock().unwrap().completed.is_empty());
+        assert_eq!(registry.offload(&fh(), id, reported), Status::BadStateId);
+        assert!(registry.offloads.lock().unwrap().completed.is_empty());
+        assert_eq!(registry.offload(&fh(), id, reported), Status::Ok);
+        worker.join().unwrap();
+        // No worker remains: duplicates must return the already verified reply.
+        assert_eq!(registry.offload(&fh(), id, reported), Status::Ok);
+    }
+
+    #[test]
+    #[ignore = "requires permission to bind reserved source ports"]
+    fn reserved_port_applies_to_delegation_control_connection() {
+        let peer = Peer::start(vec![vec![Step::ok(vec![Operation::Renew(1)])]]);
+        let mut control = Control::connect(&ControlConfig {
+            address: peer.addr,
+            auth: Auth::sys(AuthSys::current()),
+            timeout: Duration::from_secs(2),
+            reserved_port: true,
+            client_id: 1,
+            minor: 0,
+            main_session: [0; 16],
+            owner: ClientOwner {
+                verifier: [7; 8],
+                owner_id: b"v40-client".to_vec(),
+            },
+            exchange_flags: EXCHGID4_FLAG_USE_NON_PNFS,
+            machine_credentials: false,
+        })
+        .unwrap();
+        assert!((1..1024).contains(&control.rpc.local_addr().unwrap().port()));
+        control
+            .raw(vec![Operation::Renew(1)])
+            .unwrap()
+            .ensure_ok()
+            .unwrap();
+        drop(control);
+        peer.finish();
+    }
 
     #[test]
     fn recall_before_open_registration_cannot_resurrect_returned_grant() {
@@ -531,6 +968,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             peer.addr,
             Duration::from_secs(2),
+            None,
         )
         .unwrap();
         let registry = setup.registry.clone();
@@ -541,8 +979,8 @@ mod tests {
             ControlConfig {
                 address: peer.addr,
                 auth: Auth::sys(AuthSys::current()),
-                callback_auth: AuthSys::current(),
                 timeout: Duration::from_secs(2),
+                reserved_port: false,
                 client_id: 1,
                 minor: 0,
                 main_session: [0; 16],
@@ -551,6 +989,7 @@ mod tests {
                     owner_id: b"v40-client".to_vec(),
                 },
                 exchange_flags: EXCHGID4_FLAG_USE_NON_PNFS,
+                machine_credentials: false,
             },
         )
         .unwrap();

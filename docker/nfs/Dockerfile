@@ -4,6 +4,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         nfs-kernel-server \
         nfs-common \
+        python3 \
         rpcbind \
     && rm -rf /var/lib/apt/lists/*
 
@@ -20,8 +21,8 @@ set -euo pipefail
 : "${LOCKD_PORT:=32768}"
 : "${LOCKD_GRACE_TIME:=1}"
 : "${STATD_OUTGOING_PORT:=32766}"
-: "${NFSV4_GRACE_TIME:=1}"
 : "${NFSV4_LEASE_TIME:=10}"
+: "${NFSV4_GRACE_TIME:=$NFSV4_LEASE_TIME}"
 : "${NFSD_THREADS:=8}"
 
 mountd_pid=""
@@ -45,8 +46,8 @@ if ! mountpoint -q /proc/fs/nfsd; then
     mount -t nfsd nfsd /proc/fs/nfsd
 fi
 
-printf '%s\n' "$NFSV4_GRACE_TIME" > /proc/fs/nfsd/nfsv4gracetime 2>/dev/null || true
 printf '%s\n' "$NFSV4_LEASE_TIME" > /proc/fs/nfsd/nfsv4leasetime 2>/dev/null || true
+printf '%s\n' "$NFSV4_GRACE_TIME" > /proc/fs/nfsd/nfsv4gracetime 2>/dev/null || true
 
 printf '%s %s\n' "$NFS_EXPORT_DIR" "$NFS_EXPORT_OPTIONS" > /etc/exports
 

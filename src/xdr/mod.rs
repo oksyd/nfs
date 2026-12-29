@@ -1,8 +1,24 @@
-//! XDR encoding and decoding primitives used by ONC RPC and NFSv3.
+//! XDR encoding and decoding primitives for ONC RPC, NFSv3 and NFSv4.
 //!
-//! This module intentionally stays small and protocol-oriented. It covers the
-//! XDR building blocks NFSv3 needs, while higher-level modules define the
-//! protocol structs and discriminated unions.
+//! Use [`to_bytes`] and [`from_bytes`] for a complete value. For a sequence
+//! of fields, use an [`Encoder`] and a [`Decoder`]. Call [`Decoder::finish`]
+//! after the last field to detect unexpected trailing data.
+//!
+//! ```
+//! # #[cfg(feature = "protocol")]
+//! # {
+//! use nfs::xdr::{Decoder, Encoder};
+//!
+//! let mut out = Encoder::new();
+//! out.write_u32(3);
+//! out.write_string("nfs", 16)?;
+//! let mut input = Decoder::new(out.as_slice());
+//! assert_eq!(input.read_u32()?, 3);
+//! assert_eq!(input.read_string(16)?, "nfs");
+//! input.finish()?;
+//! # }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 #![cfg_attr(not(feature = "protocol"), allow(dead_code))]
 
@@ -10,7 +26,10 @@ mod decode;
 mod encode;
 mod error;
 
-#[cfg(feature = "protocol")]
+#[cfg(any(
+    feature = "protocol",
+    all(test, feature = "server", feature = "kerberos", target_os = "linux")
+))]
 pub use decode::from_bytes;
 pub use decode::{Decode, Decoder};
 pub use encode::{Encode, Encoder, to_bytes};

@@ -7,17 +7,43 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The input ended before the requested value could be decoded.
-    UnexpectedEof { needed: usize, remaining: usize },
+    UnexpectedEof {
+        /// Bytes required for the current read.
+        needed: usize,
+        /// Bytes still available in the decoder.
+        remaining: usize,
+    },
     /// Top-level decoding left unread bytes.
-    TrailingBytes { remaining: usize },
+    TrailingBytes {
+        /// Number of unconsumed bytes after decoding the value.
+        remaining: usize,
+    },
     /// XDR boolean was not `0` or `1`.
-    InvalidBool { value: u32 },
+    InvalidBool {
+        /// Unexpected unsigned word found in the boolean position.
+        value: u32,
+    },
     /// Enum discriminant was unknown for the target type.
-    InvalidDiscriminant { type_name: &'static str, value: i32 },
+    InvalidDiscriminant {
+        /// Wire type whose discriminant could not be decoded.
+        type_name: &'static str,
+        /// Unrecognized signed discriminant from the message.
+        value: i32,
+    },
     /// Encoded length exceeded the caller-provided limit.
-    LengthLimitExceeded { len: usize, max: usize },
+    LengthLimitExceeded {
+        /// Requested number of bytes or array elements.
+        len: usize,
+        /// Maximum in the same units as `len`.
+        max: usize,
+    },
     /// Encoded length cannot fit in an XDR `u32`.
-    LengthOutOfRange { len: usize },
+    LengthOutOfRange {
+        /// Length supplied to the encoder before conversion to a 32-bit count.
+        len: usize,
+    },
+    /// Invalid path representation or a malformed file name on the wire.
+    InvalidPath,
     /// XDR string payload was not valid UTF-8.
     InvalidUtf8,
 }
@@ -46,6 +72,7 @@ impl fmt::Display for Error {
             Self::LengthOutOfRange { len } => {
                 write!(f, "XDR length {len} cannot be represented as u32")
             }
+            Self::InvalidPath => f.write_str("invalid XDR path or file name"),
             Self::InvalidUtf8 => f.write_str("XDR string is not valid UTF-8"),
         }
     }

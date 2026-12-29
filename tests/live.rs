@@ -213,6 +213,17 @@ fn exercise_v4_blocking(client: &mut nfs::v4::blocking::Client, root: &str) -> R
     client.create_dir_all(&nested_dir, 0o755)?;
     client.write(&nested_file, b"nested")?;
     assert!(client.is_file(&nested_file)?);
+    if client.xattr_support(&nested_file)? {
+        client.set_xattr(&nested_file, "tag", b"\x00\xff")?;
+        assert_eq!(client.get_xattr(&nested_file, "tag")?, b"\x00\xff");
+        assert!(
+            client
+                .list_xattrs(&nested_file)?
+                .iter()
+                .any(|name| name == b"tag")
+        );
+        client.remove_xattr(&nested_file, "tag")?;
+    }
     assert_eq!(client.read(&nested_file)?, b"nested");
     assert!(
         client
@@ -427,6 +438,18 @@ async fn exercise_v4_tokio(client: &mut nfs::v4::tokio::Client, root: &str) -> R
     client.create_dir_all(&nested_dir, 0o755).await?;
     client.write(&nested_file, b"nested").await?;
     assert!(client.is_file(&nested_file).await?);
+    if client.xattr_support(&nested_file).await? {
+        client.set_xattr(&nested_file, "tag", b"\x00\xff").await?;
+        assert_eq!(client.get_xattr(&nested_file, "tag").await?, b"\x00\xff");
+        assert!(
+            client
+                .list_xattrs(&nested_file)
+                .await?
+                .iter()
+                .any(|name| name == b"tag")
+        );
+        client.remove_xattr(&nested_file, "tag").await?;
+    }
     assert_eq!(client.read(&nested_file).await?, b"nested");
     assert!(
         client

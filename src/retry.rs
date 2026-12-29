@@ -6,6 +6,18 @@ use std::time::Duration;
 /// retry inside the client, such as NFSv3 `Jukebox` and NFSv4 `Delay` or
 /// `Grace` responses. NFSv4 session recovery is handled separately because
 /// replay safety depends on the operation and state involved.
+///
+/// The default allows three retries after the initial attempt, starting at
+/// 50 ms with a one-second cap. Socket timeouts apply independently.
+///
+/// ```
+/// use nfs::RetryPolicy;
+/// use std::time::Duration;
+///
+/// let policy = RetryPolicy::new(4, Duration::from_millis(100), Duration::from_secs(1));
+/// assert_eq!(policy.max_retries(), 4);
+/// assert_eq!(RetryPolicy::disabled().max_retries(), 0);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     max_retries: u32,

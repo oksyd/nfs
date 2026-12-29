@@ -15,7 +15,7 @@ services:
       LOCKD_PORT: "32768"
       STATD_PORT: "32765"
       STATD_OUTGOING_PORT: "32766"
-      NFSV4_GRACE_TIME: "1"
+      NFSV4_GRACE_TIME: "10"
       NFSV4_LEASE_TIME: "10"
       NFSD_THREADS: "8"
     volumes:
@@ -35,11 +35,11 @@ services:
       test:
         [
           "CMD-SHELL",
-          "rpcinfo -t 127.0.0.1 nfs 3 >/dev/null 2>&1 && rpcinfo -t 127.0.0.1 nfs 4 >/dev/null 2>&1 && showmount -e 127.0.0.1 >/dev/null 2>&1",
+          "grep -qx Y /proc/fs/nfsd/v4_end_grace && rpcinfo -t 127.0.0.1 nfs 3 >/dev/null 2>&1 && rpcinfo -t 127.0.0.1 nfs 4 >/dev/null 2>&1 && showmount -e 127.0.0.1 >/dev/null 2>&1",
         ]
       interval: 5s
       timeout: 3s
-      retries: 12
+      retries: 24
       start_period: 5s
 
 volumes:

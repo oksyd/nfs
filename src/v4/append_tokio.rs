@@ -55,6 +55,22 @@ impl Client {
     /// Contention is bounded by the retry policy; failures can leave a partial
     /// append. Cancelling the future stops further chunks and queues lock cleanup
     /// after the current RPC finishes; already submitted writes can complete.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file does not exist or the lock cannot be obtained within the
+    /// retry budget. A write or unlock failure may leave appended bytes visible.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example(client: &mut nfs::v4::tokio::Client) -> nfs::Result<()> {
+    /// let record = b"completed\n";
+    /// let written = client.append_locked("/export/events.log", record).await?;
+    /// assert_eq!(written, record.len() as u64);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn append_locked(&mut self, path: &str, data: &[u8]) -> Result<u64> {
         self.append_from_reader_locked(path, std::io::Cursor::new(data.to_vec()))
             .await
@@ -66,6 +82,11 @@ impl Client {
     /// after this future is cancelled, including while the reader is pending.
     /// No pending network RPC is cancelled internally. Cleanup requires the
     /// Tokio runtime to remain running. An error may leave a partial append.
+    ///
+    /// # Errors
+    ///
+    /// Reader, lock, write and cleanup failures propagate. Inspect the file before
+    /// retrying because an error can follow a successful write.
     pub async fn append_from_reader_locked<R>(&mut self, path: &str, reader: R) -> Result<u64>
     where
         R: AsyncRead + Unpin + Send + 'static,

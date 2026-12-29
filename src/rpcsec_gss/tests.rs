@@ -566,3 +566,43 @@ fn renews_expired_context_before_sending_next_application_request() {
     assert_eq!(provider.contexts.load(Ordering::SeqCst), 2);
     peer.join().unwrap();
 }
+
+#[test]
+fn reverse_callback_rejects_downgrade_tampering_and_replay() {
+    use crate::v4::{
+        CallbackSecParms,
+        callback::{CALLBACK_PROGRAM, CallbackDispatcher, CallbackHandler},
+    };
+    struct Noop;
+    impl CallbackHandler for Noop {}
+    let session = SharedSession::new(established(GssService::Privacy));
+    let CallbackSecParms::RpcSecGss {
+        handle_from_server,
+        handle_from_client,
+        ..
+    } = session.parms().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(handle_from_server, b"ctx");
+    let dispatcher = CallbackDispatcher::new(CALLBACK_PROGRAM, 0, Some([3; 16]), Arc::new(Noop))
+        .with_reverse(session);
+    let mut initiator = established(GssService::Privacy);
+    initiator.program = CALLBACK_PROGRAM;
+    initiator.version = 1;
+    initiator.handle = handle_from_client;
+    let mut plain = header(1, CALLBACK_PROGRAM, 1, 0);
+    for _ in 0..4 {
+        plain.write_u32(0);
+    }
+    let rejected = dispatcher.dispatch(plain.as_slice()).unwrap();
+    assert!(rpc::decode_reply(1, &rejected).is_err());
+    let wire = initiator.encode(2, 0, &()).unwrap();
+    let mut tampered = wire.clone();
+    tampered[3] ^= 1;
+    let rejected = dispatcher.dispatch(&tampered).unwrap();
+    assert!(rpc::decode_reply(3, &rejected).is_err());
+    let reply = dispatcher.dispatch(&wire).unwrap();
+    assert!(initiator.decode(2, &reply).unwrap().is_empty());
+    assert!(dispatcher.dispatch(&wire).unwrap().is_empty());
+}

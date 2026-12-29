@@ -176,3 +176,106 @@ fn malformed_auth_sys_is_rejected_without_closing_dispatcher() {
         Status::Ok
     );
 }
+
+#[test]
+fn offload_and_recall_share_callback_sequence_and_replay_cache() {
+    #[derive(Default)]
+    struct Both {
+        recalls: AtomicUsize,
+        copies: AtomicUsize,
+    }
+    impl CallbackHandler for Both {
+        fn recall(&self, _: &FileHandle, _: StateId, _: bool) -> Status {
+            self.recalls.fetch_add(1, Ordering::SeqCst);
+            Status::Ok
+        }
+        fn offload(&self, handle: &FileHandle, id: StateId, result: OffloadStatusResult) -> Status {
+            assert_eq!(handle.as_bytes(), &[7]);
+            assert_eq!(id.other, [9; 12]);
+            assert_eq!(
+                result,
+                OffloadStatusResult {
+                    count: 123,
+                    complete: Some(Status::Ok)
+                }
+            );
+            self.copies.fetch_add(1, Ordering::SeqCst);
+            Status::Ok
+        }
+    }
+    let handler = Arc::new(Both::default());
+    let dispatcher = CallbackDispatcher::new(CALLBACK_PROGRAM, 0, Some([1; 16]), handler.clone());
+    assert_eq!(
+        compound_status(&dispatcher.dispatch(&request(1, 2, 0, Some(1))).unwrap()),
+        Status::Ok
+    );
+    let mut e = Encoder::new();
+    for n in [2, 0, 2, CALLBACK_PROGRAM, 1, 1, 0, 0, 0, 0] {
+        e.write_u32(n);
+    }
+    e.write_string("offload", 1024).unwrap();
+    for n in [2, 0, 2, 11] {
+        e.write_u32(n);
+    }
+    e.write_fixed_opaque(&[1; 16]);
+    for n in [2, 0, 0, 1, 0, 15] {
+        e.write_u32(n);
+    }
+    FileHandle::new(vec![7]).unwrap().encode(&mut e).unwrap();
+    StateId {
+        seqid: 1,
+        other: [9; 12],
+    }
+    .encode(&mut e)
+    .unwrap();
+    e.write_u32(0);
+    e.write_u32(0);
+    e.write_u64(123);
+    e.write_u32(2);
+    e.write_fixed_opaque(&[0; 8]);
+    let bytes = e.into_bytes();
+    let first = dispatcher.dispatch(&bytes).unwrap();
+    assert_eq!(compound_status(&first), Status::Ok);
+    assert_eq!(dispatcher.dispatch(&bytes).unwrap(), first);
+    assert_eq!(handler.copies.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        compound_status(&dispatcher.dispatch(&request(3, 2, 0, Some(3))).unwrap()),
+        Status::Ok
+    );
+    assert_eq!(handler.recalls.load(Ordering::SeqCst), 2);
+    // A v4.1 callback channel cannot carry the v4.2 CB_OFFLOAD operation.
+    let mut minor_one = bytes;
+    minor_one[52..56].copy_from_slice(&1u32.to_be_bytes());
+    // Reset SEQUENCE for the independent dispatcher.
+    minor_one[84..88].copy_from_slice(&1u32.to_be_bytes());
+    let earlier = CallbackDispatcher::new(CALLBACK_PROGRAM, 0, Some([1; 16]), handler.clone());
+    assert_eq!(
+        compound_status(&earlier.dispatch(&minor_one).unwrap()),
+        Status::OpIllegal
+    );
+    assert_eq!(handler.copies.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn offload_rejects_recursive_callback_stateid_before_handler() {
+    let mut e = Encoder::new();
+    FileHandle::new(vec![7]).unwrap().encode(&mut e).unwrap();
+    StateId {
+        seqid: 1,
+        other: [9; 12],
+    }
+    .encode(&mut e)
+    .unwrap();
+    e.write_u32(0);
+    e.write_u32(1);
+    StateId {
+        seqid: 1,
+        other: [8; 12],
+    }
+    .encode(&mut e)
+    .unwrap();
+    e.write_u64(123);
+    e.write_u32(2);
+    e.write_fixed_opaque(&[0; 8]);
+    assert!(decode_offload(&mut Decoder::new(e.as_slice())).is_err());
+}

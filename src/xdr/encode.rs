@@ -3,6 +3,11 @@ use super::{Result, checked_u32_len, padding_len};
 /// Trait for types that can be encoded as XDR.
 pub trait Encode {
     /// Encodes `self` into `encoder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an encoding error when the value violates its wire constraints. An
+    /// error can leave partially encoded output.
     fn encode(&self, encoder: &mut Encoder) -> Result<()>;
 }
 
@@ -82,6 +87,10 @@ impl Encoder {
     }
 
     /// Writes variable-length opaque data with a maximum length.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the byte count exceeds `max` or cannot fit in the XDR length word.
     pub fn write_opaque(&mut self, value: &[u8], max: usize) -> Result<()> {
         self.write_len(value.len(), max)?;
         self.write_fixed_opaque(value);
@@ -89,11 +98,21 @@ impl Encoder {
     }
 
     /// Writes a UTF-8 XDR string with a maximum byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns a length error if the UTF-8 byte count exceeds `max` or the 32-bit wire
+    /// limit.
     pub fn write_string(&mut self, value: &str, max: usize) -> Result<()> {
         self.write_opaque(value.as_bytes(), max)
     }
 
     /// Writes a variable-length array with a maximum element count.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the element count exceeds `max` or the XDR limit. A failed element can
+    /// leave a partial array in the output.
     pub fn write_array<T: Encode>(&mut self, values: &[T], max: usize) -> Result<()> {
         self.write_len(values.len(), max)?;
         for value in values {
@@ -103,6 +122,10 @@ impl Encoder {
     }
 
     /// Writes an XDR optional value encoded as a boolean followed by a value.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoding errors for a present value after writing the presence flag.
     pub fn write_optional<T: Encode>(&mut self, value: Option<&T>) -> Result<()> {
         self.write_bool(value.is_some());
         if let Some(value) = value {
@@ -127,6 +150,23 @@ impl Encoder {
 }
 
 /// Encodes a value into a fresh byte vector.
+///
+/// # Errors
+///
+/// Propagates errors from [`Encode`], including length limits on strings,
+/// arrays and opaque data.
+///
+/// ```
+/// # #[cfg(feature = "protocol")]
+/// # {
+/// use nfs::xdr::{from_bytes, to_bytes};
+///
+/// let bytes = to_bytes(&2049_u32)?;
+/// assert_eq!(bytes, [0, 0, 8, 1]);
+/// assert_eq!(from_bytes::<u32>(&bytes)?, 2049);
+/// # }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn to_bytes<T: Encode + ?Sized>(value: &T) -> Result<Vec<u8>> {
     let mut encoder = Encoder::new();
     value.encode(&mut encoder)?;

@@ -9,20 +9,35 @@ on:
 permissions:
   contents: read
 
+# Select the tested compiler even when rust-toolchain.toml tracks stable.
+env:
+  RUSTUP_TOOLCHAIN: "1.101.0"
+
 jobs:
   build-features:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust and musl target
-        run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-unknown-linux-musl && rustup default 1.98.1
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - name: Check feature combinations
         run: |
           cargo check --no-default-features --all-targets
+          cargo check --no-default-features --features server --all-targets
+          cargo check --no-default-features --features server,kerberos --all-targets
           cargo check --no-default-features --features tokio --all-targets
           cargo check --target x86_64-unknown-linux-musl --all-targets
           cargo check --target x86_64-unknown-linux-musl --all-features --all-targets
+      - name: Check Rustdoc and examples
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps
+          cargo doc --no-deps --no-default-features --features tokio
+          cargo doc --no-deps --no-default-features --features server
+          cargo doc --no-deps --all-features
+          cargo test --doc
 
   nfs-live:
     runs-on: ubuntu-24.04
@@ -30,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
-        run: rustup toolchain install 1.98.1 --profile minimal && rustup default 1.98.1
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: Swatinem/rust-cache@v2
       - name: Run unit and recovery tests
         run: cargo test --all-features
@@ -41,7 +56,8 @@ jobs:
           NFS_RS_V3_TARGET: 127.0.0.1:/srv/nfs-rs/export
           NFS_RS_V4_HOST: 127.0.0.1
           NFS_RS_TEST_PREFIX: /
-        run: cargo test --test live --test v40_live --test v3_transport_live --test locked_append_live --all-features -- --nocapture
+          NFS_RS_EXTENDED_LIVE: "1"
+        run: cargo test --test extended_live --test live --test v40_live --test v3_transport_live --test locked_append_live --all-features -- --nocapture
       - name: Verify idle delegation recalls
         env:
           NFS_RS_REQUIRE_DELEGATION: "1"
@@ -52,29 +68,90 @@ jobs:
         if: always()
         run: docker compose -f docker/nfs/compose.yml down -v
 
+  server-live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Linux NFS client image
+        run: docker build -t nfs-rs-nfs:latest docker/nfs
+      - name: Verify kernel mounts, I/O and cross-protocol locks
+        run: python3 docker/server/check.py
+      - name: Verify multi-export mounts and active policy changes
+        run: python3 docker/server/exports_check.py --no-build
+      - name: Verify kernel FD and lock recovery after SIGKILL
+        run: python3 docker/server/recovery_check.py --no-build
+      - name: Exercise concurrent clients and interrupted records
+        env:
+          NFS_SERVER_SOAK_SECONDS: "60"
+        run: cargo test --all-features --test server concurrent_reconnect_and_fault_soak -- --ignored --nocapture
+
   kerberos-live:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
-        run: rustup toolchain install 1.98.1 --profile minimal && rustup default 1.98.1
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: Swatinem/rust-cache@v2
-      - name: Build Kerberos interoperability tests
-        run: cargo test --all-features --test gss_live --no-run --message-format=json > /tmp/nfs-gss-artifacts.jsonl
-      - name: Start MIT Kerberos and NFS-Ganesha
-        run: docker compose -f docker/kerberos/compose.yml up -d --build --wait
-      - name: Verify krb5, krb5i and krb5p
+      - name: Build Kerberos and Linux server tests
+        shell: bash
         run: |
-          python3 - <<'PY'
-          import json
-          import pathlib
-          import subprocess
-          artifacts = [json.loads(line) for line in pathlib.Path('/tmp/nfs-gss-artifacts.jsonl').read_text().splitlines() if line.startswith('{')]
-          binary = next(pathlib.Path(item['executable']) for item in artifacts if item.get('executable') and item.get('target', {}).get('name') == 'gss_live')
-          binary = pathlib.Path('/build') / binary.relative_to(pathlib.Path.cwd() / 'target')
-          subprocess.run(['docker', 'exec', '-e', 'NFS_GSS_LIVE=1', 'nfs-rs-kerberos', str(binary), '--nocapture', '--test-threads=1'], check=True)
-          PY
+          # Resolve executable names from Cargo, including its hash and build layout.
+          cargo test --all-features --no-run --message-format=json-render-diagnostics \
+            --lib --test gss_live --test server_gss_live --test server_udp --test server_offload \
+            --test server_nlm --test server_special --test server_quota --test server_failover |
+            jq -r --arg root "$PWD/target/" '
+              select(.reason == "compiler-artifact" and .profile.test and .executable != null) |
+              "TEST_\(.target.name | ascii_upcase)=/build/\(.executable | ltrimstr($root))"
+            ' >> "$GITHUB_ENV"
+      - name: Start MIT Kerberos and NFS-Ganesha
+        run: |
+          docker compose -f docker/kerberos/compose.yml up -d --build --wait
+          image=$(docker inspect --format '{{.Image}}' nfs-rs-kerberos)
+          echo "TEST_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Verify krb5, krb5i and krb5p over TCP, UDP and interserver COPY
+        run: |
+          docker exec -e NFS_GSS_LIVE=1 nfs-rs-kerberos "$TEST_GSS_LIVE" --nocapture --test-threads=1
+          for suite in "$TEST_SERVER_GSS_LIVE" "$TEST_SERVER_UDP" "$TEST_SERVER_OFFLOAD"; do
+            docker exec nfs-rs-kerberos "$suite" --ignored --nocapture --test-threads=1
+          done
+      - name: Verify authenticated callbacks, reserved ports, ACLs, persistent handles and Flex Files
+        run: |
+          # The distributed layout test starts node_process itself for each metadata and data server.
+          docker exec -e TMPDIR=/tmp/native-handles -e NFS_DISTRIBUTED_TEST_ROOT=/tmp/native-handles \
+            nfs-rs-kerberos "$TEST_NFS" --ignored --nocapture --test-threads=1 \
+            --skip server::distributed::linux::tests::node_process
+      - name: Verify process failover, NLM callbacks, lock recovery and device nodes
+        run: |
+          # NLM binds port 111. Give each suite a fresh network namespace without rpcbind.
+          for suite in "$TEST_SERVER_FAILOVER" "$TEST_SERVER_NLM" "$TEST_SERVER_SPECIAL"; do
+            docker run --rm --network none --cap-add DAC_READ_SEARCH --cap-add MKNOD \
+              --tmpfs /export:rw,mode=1777 --tmpfs /tmp:rw,mode=1777 -e NFS_TEST_FAILOVER_ROOT=/export \
+              -v "$PWD/target:/build:ro" --entrypoint "$suite" "$TEST_IMAGE" \
+              --ignored --nocapture --test-threads=1
+          done
+      - name: Verify user and group quotas on a disposable filesystem
+        run: |
+          # Docker's --tmpfs option rejects quota flags. Anonymous local volumes accept them.
+          if grep -qs '^CONFIG_TMPFS_QUOTA=y$' "/boot/config-$(uname -r)"; then
+            storage='type=volume,dst=/export,volume-nocopy,volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=size=64m,usrquota,grpquota"'
+          else
+            work=$(mktemp -d)
+            mkdir "$work/export"
+            trap 'rm -f "$work/volume" && rmdir "$work/export" "$work"' EXIT
+            truncate -s 64M "$work/volume"
+            mkfs.ext4 -q -O quota -E quotatype=usrquota:grpquota "$work/volume"
+            sudo mount -o loop,usrquota,grpquota "$work/volume" "$work/export"
+            trap 'sudo umount "$work/export" && rm -f "$work/volume" && rmdir "$work/export" "$work"' EXIT
+            storage="type=bind,src=$work/export,dst=/export"
+          fi
+          docker run --rm --network none --cap-add SYS_ADMIN -e NFS_TEST_QUOTA_ROOT=/export \
+            --mount "$storage" -v "$PWD/target:/build:ro" --entrypoint "$TEST_SERVER_QUOTA" \
+            "$TEST_IMAGE" --ignored --nocapture
       - name: Stop Kerberos test server
         if: always()
         run: docker compose -f docker/kerberos/compose.yml down -v

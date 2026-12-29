@@ -370,6 +370,8 @@ fn rfc7530_8881_7862_status_codes_round_trip() {
         (10092, Status::WrongLfs),
         (10093, Status::BadLabel),
         (10094, Status::OffloadNoReqs),
+        (10095, Status::NoXattr),
+        (10096, Status::XattrTooBig),
     ];
 
     for (code, status) in statuses {
@@ -477,6 +479,10 @@ fn rfc7530_8881_7862_operation_codes_round_trip() {
         (69, OpCode::Seek, "SEEK"),
         (70, OpCode::WriteSame, "WRITE_SAME"),
         (71, OpCode::Clone, "CLONE"),
+        (72, OpCode::GetXattr, "GETXATTR"),
+        (73, OpCode::SetXattr, "SETXATTR"),
+        (74, OpCode::ListXattrs, "LISTXATTRS"),
+        (75, OpCode::RemoveXattr, "REMOVEXATTR"),
         (10044, OpCode::Illegal, "ILLEGAL"),
     ];
 
@@ -1122,6 +1128,66 @@ fn implemented_operation_variants_map_to_spec_opcodes() {
         assert_eq!(
             &to_bytes(&operation).unwrap()[..4],
             &opcode.as_u32().to_be_bytes()
+        );
+    }
+}
+
+#[test]
+fn rfc8276_xattr_payloads_preserve_binary_keys_and_change_info() {
+    use nfs::xdr::from_bytes;
+    assert_eq!(FATTR4_XATTR_SUPPORT, 82);
+    assert_eq!(
+        (ACCESS4_XAREAD, ACCESS4_XAWRITE, ACCESS4_XALIST),
+        (64, 128, 256)
+    );
+    let words = |words: &[u32]| {
+        words
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect::<Vec<_>>()
+    };
+    let payload = Operation::SetXattr {
+        option: SetXattrOption::Replace,
+        key: vec![0xff],
+        value: vec![0, 1, 2],
+    };
+    assert_eq!(
+        to_bytes(&payload).unwrap(),
+        words(&[73, 2, 1, 0xff000000, 3, 0x00010200])
+    );
+    assert_eq!(
+        to_bytes(&Operation::ListXattrs {
+            cookie: 1 << 32,
+            max_count: 24
+        })
+        .unwrap(),
+        words(&[74, 1, 0, 24])
+    );
+    let response = words(&[74, 0, 0, 1, 1, 1, 0xff000000, 1]);
+    assert_eq!(
+        from_bytes::<OperationResult>(&response).unwrap(),
+        OperationResult::ListXattrs {
+            status: Status::Ok,
+            page: Some(XattrPage {
+                cookie: 1,
+                names: vec![vec![0xff]],
+                eof: true
+            })
+        }
+    );
+    assert!(from_bytes::<OperationResult>(&response[..response.len() - 4]).is_err());
+    for op in [OpCode::SetXattr, OpCode::RemoveXattr] {
+        assert_eq!(
+            from_bytes::<OperationResult>(&words(&[op.as_u32(), 0, 1, 0, 20, 0, 21])).unwrap(),
+            OperationResult::XattrChange {
+                op,
+                status: Status::Ok,
+                change: Some(XattrChange {
+                    atomic: true,
+                    before: 20,
+                    after: 21
+                })
+            }
         );
     }
 }

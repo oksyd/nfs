@@ -5,6 +5,25 @@
 //! explicitly unlocked; they do not have a lease and are not automatically
 //! recovered after a server restart. Applications with NSM monitoring can use
 //! `lock_request` and `reclaim` with their own monitor state.
+//!
+//! # Checking for contention
+//!
+//! TEST returns information about an existing conflict. Another owner can
+//! acquire the range before the next LOCK request. Always check the LOCK result.
+//!
+//! ```no_run
+//! # #[cfg(any(feature = "blocking", feature = "tokio"))]
+//! # {
+//! use nfs::v3::{FileHandle, nlm::NlmClient};
+//!
+//! fn check(locks: &mut NlmClient, file: FileHandle) -> nfs::Result<()> {
+//!     if let Some(holder) = locks.test_range(file, true, 0, 4096)? {
+//!         println!("Conflicting range starts at byte {}", holder.offset);
+//!     }
+//!     Ok(())
+//! }
+//! # }
+//! ```
 #![cfg_attr(not(any(feature = "blocking", feature = "tokio")), allow(dead_code))]
 
 use super::FileHandle;
@@ -12,7 +31,9 @@ use crate::xdr::{Decode, Decoder, Encode, Encoder};
 use crate::{Error, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// ONC RPC program number for the Network Lock Manager.
 pub const NLM_PROGRAM: u32 = 100021;
+/// Lock manager protocol version with 64-bit ranges for NFSv3 files.
 pub const NLM_VERSION: u32 = 4;
 const NETOBJ_MAX: usize = 1024;
 const CALLER_MAX: usize = 1024;
@@ -21,19 +42,31 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 /// NLMv4 status, preserving unknown server extensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NlmStatus {
+    /// The lock manager granted the request.
     Granted,
+    /// A conflicting grant prevents the requested lock.
     Denied,
+    /// The lock manager lacks resources to record the lock.
     DeniedNoLocks,
+    /// The request is queued. Wait for a GRANTED callback before using the lock.
     Blocked,
+    /// The server is allowing previous owners to reclaim locks during recovery.
     DeniedGracePeriod,
+    /// Waiting for this lock would create a dependency cycle.
     Deadlock,
+    /// The backing filesystem is read-only.
     ReadOnlyFs,
+    /// The supplied file handle no longer resolves to the locked object.
     StaleFileHandle,
+    /// The requested range exceeds the server's supported file size.
     FileTooBig,
+    /// The request failed without a more specific lock status.
     Failed,
+    /// Unrecognized lock status, retaining its unsigned wire value.
     Unknown(u32),
 }
 impl NlmStatus {
+    /// Decodes the server's NLMv4 status without discarding extension values.
     pub fn from_u32(value: u32) -> Self {
         match value {
             0 => Self::Granted,
@@ -49,6 +82,7 @@ impl NlmStatus {
             other => Self::Unknown(other),
         }
     }
+    /// Returns the wire code, including the original number for [`Self::Unknown`].
     pub fn as_u32(self) -> u32 {
         match self {
             Self::Granted => 0,
@@ -69,11 +103,17 @@ impl NlmStatus {
 /// Identifies an NLM owner and byte range. A zero length extends to EOF.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NlmLock {
+    /// Hostname by which the server identifies the caller for monitoring.
     pub caller_name: String,
+    /// NFSv3 handle for the file containing the range.
     pub file_handle: FileHandle,
+    /// Opaque lock owner identifier. Keep it unchanged for unlock and reclaim.
     pub owner: Vec<u8>,
+    /// Caller-supplied process identifier sent in the NLM `svid` field.
     pub process_id: i32,
+    /// First locked byte, counted from zero.
     pub offset: u64,
+    /// Number of locked bytes, or zero for an open-ended range.
     pub length: u64,
 }
 impl Encode for NlmLock {
@@ -91,10 +131,15 @@ impl Encode for NlmLock {
 /// Description of the conflicting lock returned by TEST.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NlmHolder {
+    /// True for an exclusive grant, false for a shared one.
     pub exclusive: bool,
+    /// Holder's process identifier as reported by the server.
     pub process_id: i32,
+    /// Opaque identity of the conflicting lock owner.
     pub owner: Vec<u8>,
+    /// First byte of the conflicting range.
     pub offset: u64,
+    /// Conflicting byte count. Zero denotes a range extending through EOF.
     pub length: u64,
 }
 impl Decode for NlmHolder {
@@ -113,10 +158,15 @@ impl Decode for NlmHolder {
 /// NSM service at `lock.caller_name`; blocked requests require GRANTED callbacks.
 #[derive(Debug, Clone)]
 pub struct NlmLockRequest {
+    /// Owner, file and byte range to acquire or reclaim.
     pub lock: NlmLock,
+    /// Request exclusive access when true, shared access otherwise.
     pub exclusive: bool,
+    /// Allow queuing on conflict. Set only if the caller handles GRANTED callbacks.
     pub block: bool,
+    /// Reclaim an earlier grant during server recovery. Leave false for new locks.
     pub reclaim: bool,
+    /// Local status monitor's reboot state for monitored requests.
     pub monitor_state: i32,
 }
 
@@ -127,9 +177,11 @@ pub struct NlmLockToken {
     request: NlmLockRequest,
 }
 impl NlmLockToken {
+    /// Borrows the owner and range to which this grant applies.
     pub fn lock(&self) -> &NlmLock {
         &self.request.lock
     }
+    /// Returns true for an exclusive grant and false for a shared grant.
     pub fn exclusive(&self) -> bool {
         self.request.exclusive
     }
@@ -234,30 +286,68 @@ fn new_client_id() -> u64 {
     nanos ^ NEXT_OWNER.fetch_add(1, Ordering::Relaxed) ^ (u64::from(std::process::id()) << 32)
 }
 
+/// Blocking lock manager client for a single NLM endpoint.
+///
+/// Use [`Self::unlock`] on a successful grant. After an interrupted acquisition,
+/// [`Self::tracked_locks`] retains the owner needed to resolve the uncertain outcome.
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 #[derive(Debug)]
 pub struct NlmClient {
+    #[cfg(feature = "tls")]
+    tls: Option<crate::tls::ClientConfig>,
     rpc: super::blocking_rpc::RpcClient,
     client_id: u64,
+    reserved_port: bool,
     tracked: Vec<NlmLockRequest>,
 }
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 impl NlmClient {
+    #[cfg(all(feature = "blocking", feature = "tls"))]
+    pub(super) fn secure(mut self, tls: Option<crate::tls::ClientConfig>) -> Result<Self> {
+        self.rpc = self.rpc.secure(tls.as_ref(), NLM_PROGRAM, NLM_VERSION)?;
+        self.tls = tls;
+        Ok(self)
+    }
     /// Connects to an explicit NLMv4 endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if name resolution, socket setup or connection to the lock
+    /// manager fails.
     pub fn connect<A: std::net::ToSocketAddrs>(
         addr: A,
         auth: crate::rpc::AuthSys,
         timeout: Option<std::time::Duration>,
         transport: super::Transport,
     ) -> Result<Self> {
+        Self::connect_with_reserved_port(addr, auth, timeout, transport, false)
+    }
+
+    /// Connects with an optional reserved source port. Reconnects retain this setting.
+    ///
+    /// # Errors
+    ///
+    /// Returns a socket error if setup fails, including when no reserved port can be
+    /// bound under the requested policy.
+    pub fn connect_with_reserved_port<A: std::net::ToSocketAddrs>(
+        addr: A,
+        auth: crate::rpc::AuthSys,
+        timeout: Option<std::time::Duration>,
+        transport: super::Transport,
+        reserved_port: bool,
+    ) -> Result<Self> {
         Ok(Self {
-            rpc: super::blocking_rpc::RpcClient::connect_transport(
+            #[cfg(feature = "tls")]
+            tls: None,
+            rpc: super::blocking_rpc::RpcClient::connect_transport_with_reserved_port(
                 addr,
                 crate::rpc::Auth::sys(auth),
                 timeout,
                 transport,
+                reserved_port,
             )?,
             client_id: new_client_id(),
+            reserved_port,
             tracked: Vec::new(),
         })
     }
@@ -266,7 +356,12 @@ impl NlmClient {
         &self.tracked
     }
 
-    /// Replaces only the transport, preserving lock owner identities.
+    /// Replaces the transport, preserving lock owner identities and the source-port policy.
+    ///
+    /// # Errors
+    ///
+    /// A failed connection attempt leaves the previous transport and tracked requests
+    /// in place.
     pub fn reconnect<A: std::net::ToSocketAddrs>(
         &mut self,
         addr: A,
@@ -274,17 +369,26 @@ impl NlmClient {
         timeout: Option<std::time::Duration>,
         transport: super::Transport,
     ) -> Result<()> {
-        self.rpc = super::blocking_rpc::RpcClient::connect_transport(
+        let rpc = super::blocking_rpc::RpcClient::connect_transport_with_reserved_port(
             addr,
             crate::rpc::Auth::sys(auth),
             timeout,
             transport,
+            self.reserved_port,
         )?;
+        #[cfg(feature = "tls")]
+        let rpc = rpc.secure(self.tls.as_ref(), NLM_PROGRAM, NLM_VERSION)?;
+        self.rpc = rpc;
         Ok(())
     }
 
     /// Releases every tracked lock, including requests with unknown outcomes.
     /// Successfully released entries are removed; failed entries remain.
+    ///
+    /// # Errors
+    ///
+    /// Stops on the first failed unlock. Remaining entries stay tracked for a
+    /// subsequent cleanup attempt.
     pub fn unlock_all(&mut self) -> Result<()> {
         let entries = self.tracked.clone();
         for entry in entries {
@@ -294,6 +398,11 @@ impl NlmClient {
     }
 
     /// Checks a range using a fresh owner identity without acquiring a lock.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an overflowing range. Lock conflicts return `Ok(Some(holder))`. Other
+    /// server failures and RPC errors propagate.
     pub fn test_range(
         &mut self,
         handle: FileHandle,
@@ -306,6 +415,11 @@ impl NlmClient {
     }
 
     /// Checks whether a byte range conflicts with another owner's lock.
+    ///
+    /// # Errors
+    ///
+    /// An unexpected cookie, malformed reply or failure status other than
+    /// [`NlmStatus::Denied`] causes an error. A conflict returns the holder.
     pub fn test(&mut self, lock: &NlmLock, exclusive: bool) -> Result<Option<NlmHolder>> {
         let cookie = cookie();
         let request = Request {
@@ -326,6 +440,11 @@ impl NlmClient {
         Ok(holder)
     }
     /// Acquires a nonblocking, nonmonitored lock. A zero length extends to EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Nlm`] on denial. A range overflow fails locally. A lost reply
+    /// can leave a lock tracked for [`Self::unlock_all`].
     pub fn lock(
         &mut self,
         handle: FileHandle,
@@ -349,6 +468,11 @@ impl NlmClient {
     }
     /// Sends LOCK (`monitored = true`) or NM_LOCK (`false`). Returns the exact
     /// server status; BLOCKED means pending, never an acquired lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for encoding, transport or reply validation failures. Server
+    /// denials and blocked requests are returned as statuses.
     pub fn lock_request(&mut self, args: &NlmLockRequest, monitored: bool) -> Result<NlmStatus> {
         let cookie = cookie();
         let request = Request {
@@ -374,6 +498,11 @@ impl NlmClient {
     /// Reclaims a previous lock during the server's recovery grace period.
     /// The caller must first establish that the server restarted. This method
     /// never falls back to acquiring an ordinary new lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a foreign token, a failed RPC or a rejected reclaim. Do
+    /// not rely on the old grant after a failed reclaim.
     pub fn reclaim(&mut self, token: &NlmLockToken) -> Result<()> {
         self.check_token(token)?;
         let mut request = token.request.clone();
@@ -382,6 +511,11 @@ impl NlmClient {
     }
     /// Cancels a pending blocking lock request. A denied CANCEL can race with
     /// GRANTED; the caller must also process its GRANTED callback or unlock.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the request cannot be sent or the reply is invalid. Check the returned
+    /// status for a race with a grant.
     pub fn cancel(&mut self, lock: &NlmLock, exclusive: bool, block: bool) -> Result<NlmStatus> {
         let cookie = cookie();
         let request = Request {
@@ -397,11 +531,21 @@ impl NlmClient {
     }
     /// Releases a lock token owned by this client. On error the caller keeps
     /// the token and can resolve an unknown outcome or retry the unlock.
+    ///
+    /// # Errors
+    ///
+    /// Rejects tokens from another client. A failed unlock leaves the request tracked
+    /// for cleanup.
     pub fn unlock(&mut self, token: &NlmLockToken) -> Result<()> {
         self.check_token(token)?;
         self.unlock_request(&token.request.lock)
     }
     /// Releases a range using an explicit owner identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a rejected release, a mismatched reply cookie or a
+    /// transport failure.
     pub fn unlock_request(&mut self, lock: &NlmLock) -> Result<()> {
         let cookie = cookie();
         let request = Request {
@@ -427,31 +571,72 @@ impl NlmClient {
     }
 }
 
+/// Asynchronous NLMv4 client using Tokio sockets.
+///
+/// Cancelling a lock future can leave a grant on the server. Keep the client and use
+/// [`Self::unlock_all`] to clean up tracked requests after reconnecting.
 #[cfg(feature = "tokio")]
 #[derive(Debug)]
 pub struct TokioNlmClient {
+    #[cfg(feature = "tokio-tls")]
+    tls: Option<crate::tls::ClientConfig>,
     rpc: super::tokio_rpc::RpcClient,
     client_id: u64,
+    reserved_port: bool,
     tracked: Vec<NlmLockRequest>,
 }
 #[cfg(feature = "tokio")]
 impl TokioNlmClient {
+    #[cfg(feature = "tokio-tls")]
+    pub(super) async fn secure(mut self, tls: Option<crate::tls::ClientConfig>) -> Result<Self> {
+        self.rpc = self
+            .rpc
+            .secure(tls.as_ref(), NLM_PROGRAM, NLM_VERSION)
+            .await?;
+        self.tls = tls;
+        Ok(self)
+    }
     /// Connects to an explicit NLMv4 endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if name resolution, socket setup or connection to the lock
+    /// manager fails.
     pub async fn connect<A: ::tokio::net::ToSocketAddrs>(
         addr: A,
         auth: crate::rpc::AuthSys,
         timeout: Option<std::time::Duration>,
         transport: super::Transport,
     ) -> Result<Self> {
+        Self::connect_with_reserved_port(addr, auth, timeout, transport, false).await
+    }
+
+    /// Connects with an optional reserved source port. Reconnects retain this setting.
+    ///
+    /// # Errors
+    ///
+    /// Returns a socket error if setup fails, including when no reserved port can be
+    /// bound under the requested policy.
+    pub async fn connect_with_reserved_port<A: ::tokio::net::ToSocketAddrs>(
+        addr: A,
+        auth: crate::rpc::AuthSys,
+        timeout: Option<std::time::Duration>,
+        transport: super::Transport,
+        reserved_port: bool,
+    ) -> Result<Self> {
         Ok(Self {
-            rpc: super::tokio_rpc::RpcClient::connect_transport(
+            #[cfg(feature = "tokio-tls")]
+            tls: None,
+            rpc: super::tokio_rpc::RpcClient::connect_transport_with_reserved_port(
                 addr,
                 crate::rpc::Auth::sys(auth),
                 timeout,
                 transport,
+                reserved_port,
             )
             .await?,
             client_id: new_client_id(),
+            reserved_port,
             tracked: Vec::new(),
         })
     }
@@ -460,7 +645,12 @@ impl TokioNlmClient {
         &self.tracked
     }
 
-    /// Replaces only the transport, preserving lock owner identities.
+    /// Replaces the transport, preserving lock owner identities and the source-port policy.
+    ///
+    /// # Errors
+    ///
+    /// A failed connection attempt leaves the previous transport and tracked requests
+    /// in place.
     pub async fn reconnect<A: ::tokio::net::ToSocketAddrs>(
         &mut self,
         addr: A,
@@ -468,18 +658,29 @@ impl TokioNlmClient {
         timeout: Option<std::time::Duration>,
         transport: super::Transport,
     ) -> Result<()> {
-        self.rpc = super::tokio_rpc::RpcClient::connect_transport(
+        let rpc = super::tokio_rpc::RpcClient::connect_transport_with_reserved_port(
             addr,
             crate::rpc::Auth::sys(auth),
             timeout,
             transport,
+            self.reserved_port,
         )
         .await?;
+        #[cfg(feature = "tokio-tls")]
+        let rpc = rpc
+            .secure(self.tls.as_ref(), NLM_PROGRAM, NLM_VERSION)
+            .await?;
+        self.rpc = rpc;
         Ok(())
     }
 
     /// Releases every tracked lock, including requests with unknown outcomes.
     /// Successfully released entries are removed; failed entries remain.
+    ///
+    /// # Errors
+    ///
+    /// Stops on the first failed unlock. Remaining entries stay tracked for a
+    /// subsequent cleanup attempt.
     pub async fn unlock_all(&mut self) -> Result<()> {
         let entries = self.tracked.clone();
         for entry in entries {
@@ -489,6 +690,11 @@ impl TokioNlmClient {
     }
 
     /// Checks a range using a fresh owner identity without acquiring a lock.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an overflowing range. Lock conflicts return `Ok(Some(holder))`. Other
+    /// server failures and RPC errors propagate.
     pub async fn test_range(
         &mut self,
         handle: FileHandle,
@@ -501,6 +707,11 @@ impl TokioNlmClient {
     }
 
     /// Checks whether a byte range conflicts with another owner's lock.
+    ///
+    /// # Errors
+    ///
+    /// An unexpected cookie, malformed reply or failure status other than
+    /// [`NlmStatus::Denied`] causes an error. A conflict returns the holder.
     pub async fn test(&mut self, lock: &NlmLock, exclusive: bool) -> Result<Option<NlmHolder>> {
         let cookie = cookie();
         let request = Request {
@@ -521,6 +732,11 @@ impl TokioNlmClient {
         Ok(holder)
     }
     /// Acquires a nonblocking, nonmonitored lock. A zero length extends to EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Nlm`] on denial. A range overflow fails locally. A lost reply
+    /// can leave a lock tracked for [`Self::unlock_all`].
     pub async fn lock(
         &mut self,
         handle: FileHandle,
@@ -544,6 +760,11 @@ impl TokioNlmClient {
     }
     /// Sends LOCK (`monitored = true`) or NM_LOCK (`false`). Returns the exact
     /// server status; BLOCKED means pending, never an acquired lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for encoding, transport or reply validation failures. Server
+    /// denials and blocked requests are returned as statuses.
     pub async fn lock_request(
         &mut self,
         args: &NlmLockRequest,
@@ -576,6 +797,11 @@ impl TokioNlmClient {
     /// Reclaims a previous lock during the server's recovery grace period.
     /// The caller must first establish that the server restarted. This method
     /// never falls back to acquiring an ordinary new lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a foreign token, a failed RPC or a rejected reclaim. Do
+    /// not rely on the old grant after a failed reclaim.
     pub async fn reclaim(&mut self, token: &NlmLockToken) -> Result<()> {
         self.check_token(token)?;
         let mut request = token.request.clone();
@@ -584,6 +810,11 @@ impl TokioNlmClient {
     }
     /// Cancels a pending blocking lock request. A denied CANCEL can race with
     /// GRANTED; the caller must also process its GRANTED callback or unlock.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the request cannot be sent or the reply is invalid. Check the returned
+    /// status for a race with a grant.
     pub async fn cancel(
         &mut self,
         lock: &NlmLock,
@@ -604,11 +835,21 @@ impl TokioNlmClient {
     }
     /// Releases a lock token owned by this client. On error the caller keeps
     /// the token and can resolve an unknown outcome or retry the unlock.
+    ///
+    /// # Errors
+    ///
+    /// Rejects tokens from another client. A failed unlock leaves the request tracked
+    /// for cleanup.
     pub async fn unlock(&mut self, token: &NlmLockToken) -> Result<()> {
         self.check_token(token)?;
         self.unlock_request(&token.request.lock).await
     }
     /// Releases a range using an explicit owner identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a rejected release, a mismatched reply cookie or a
+    /// transport failure.
     pub async fn unlock_request(&mut self, lock: &NlmLock) -> Result<()> {
         let cookie = cookie();
         let request = Request {
@@ -919,6 +1160,63 @@ mod tests {
         client.unlock_all().await?;
         assert!(client.tracked_locks().is_empty());
         task.join().unwrap();
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "blocking"))]
+    #[test]
+    #[ignore = "requires permission to bind reserved source ports"]
+    fn blocking_nlm_reserved_port_survives_reconnect() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let mut client = NlmClient::connect_with_reserved_port(
+            address,
+            crate::AuthSys::current(),
+            Some(Duration::from_secs(2)),
+            super::super::Transport::Tcp,
+            true,
+        )?;
+        let (first, peer) = listener.accept()?;
+        assert!(peer.port() < 1024);
+        client.reconnect(
+            address,
+            crate::AuthSys::current(),
+            Some(Duration::from_secs(2)),
+            super::super::Transport::Tcp,
+        )?;
+        let (second, peer) = listener.accept()?;
+        assert!(peer.port() < 1024);
+        drop((client, first, second));
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "tokio"))]
+    #[::tokio::test(flavor = "current_thread")]
+    #[ignore = "requires permission to bind reserved source ports"]
+    async fn tokio_nlm_reserved_port_survives_reconnect() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let mut client = TokioNlmClient::connect_with_reserved_port(
+            address,
+            crate::AuthSys::current(),
+            Some(Duration::from_secs(2)),
+            super::super::Transport::Tcp,
+            true,
+        )
+        .await?;
+        let (first, peer) = listener.accept()?;
+        assert!(peer.port() < 1024);
+        client
+            .reconnect(
+                address,
+                crate::AuthSys::current(),
+                Some(Duration::from_secs(2)),
+                super::super::Transport::Tcp,
+            )
+            .await?;
+        let (second, peer) = listener.accept()?;
+        assert!(peer.port() < 1024);
+        drop((client, first, second));
         Ok(())
     }
 }

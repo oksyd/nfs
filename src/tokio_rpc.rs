@@ -8,21 +8,154 @@ use crate::rpc::{
     Auth, DEFAULT_MAX_RECORD_SIZE, FRAGMENT_LEN_MASK, LAST_FRAGMENT, decode_reply, default_stamp,
     encode_call, validate_max_record_size,
 };
-use crate::rpcsec_gss::{GssNegotiation, GssSession};
+use crate::rpcsec_gss::{GssNegotiation, SharedSession};
 use crate::xdr::Encode;
+
+#[cfg(not(feature = "tokio-tls"))]
+type Stream = TcpStream;
+#[cfg(feature = "tokio-tls")]
+#[derive(Debug)]
+enum Stream {
+    Plain(TcpStream),
+    Secure(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+#[cfg(feature = "tokio-tls")]
+impl From<TcpStream> for Stream {
+    fn from(stream: TcpStream) -> Self {
+        Self::Plain(stream)
+    }
+}
+#[cfg(feature = "tokio-tls")]
+impl std::ops::Deref for Stream {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            Self::Secure(s) => s.get_ref().0,
+        }
+    }
+}
+#[cfg(feature = "tokio-tls")]
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+#[cfg(feature = "tokio-tls")]
+impl ::tokio::io::AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ::tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Secure(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+#[cfg(feature = "tokio-tls")]
+impl ::tokio::io::AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Secure(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Secure(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Secure(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct RpcClient {
-    stream: TcpStream,
+    stream: Stream,
     xid: u32,
     auth: Auth,
     max_record_size: usize,
     timeout: Option<Duration>,
     interrupted: bool,
-    gss: Option<GssSession>,
+    gss: Option<SharedSession>,
+    #[cfg(feature = "ssv")]
+    pub(crate) ssv: Option<SharedSession>,
+    #[cfg(feature = "ssv")]
+    use_ssv: bool,
 }
 
 impl RpcClient {
+    #[cfg(feature = "ssv")]
+    pub(crate) fn select_protection(&mut self, ops: &[crate::v4::OpCode]) {
+        use crate::v4::OpCode;
+        self.use_ssv = self.ssv.is_some()
+            && ops.iter().any(|op| {
+                matches!(
+                    op,
+                    OpCode::CreateSession
+                        | OpCode::BindConnToSession
+                        | OpCode::DestroySession
+                        | OpCode::DestroyClientId
+                        | OpCode::BackchannelCtl
+                        | OpCode::DelegPurge
+                )
+            });
+    }
+    pub(crate) fn callback_security(&self) -> Option<SharedSession> {
+        self.gss.clone()
+    }
+
+    #[cfg(feature = "tokio-tls")]
+    pub(crate) async fn secure(
+        mut self,
+        tls: Option<&crate::tls::ClientConfig>,
+        program: u32,
+        version: u32,
+    ) -> Result<Self> {
+        let Some(tls) = tls else {
+            return Ok(self);
+        };
+        if matches!(self.auth, Auth::Gss(_)) {
+            return Err(Error::Protocol(
+                "RPC-with-TLS does not support RPCSEC_GSS channel binding".into(),
+            ));
+        }
+        let xid = self.next_xid();
+        let cap = self.max_record_size;
+        self.max_record_size = 1024;
+        self.write_record(&crate::tls::probe(xid, program, version))
+            .await?;
+        let reply = self.read_record().await?;
+        self.max_record_size = cap;
+        crate::tls::verify(xid, &reply)?;
+        let Stream::Plain(socket) = self.stream else {
+            return Err(Error::Protocol("duplicate RPC-with-TLS negotiation".into()));
+        };
+        let handshake =
+            tokio_rustls::TlsConnector::from(tls.config.clone()).connect(tls.name.clone(), socket);
+        let stream = if let Some(time) = self.timeout {
+            ::tokio::time::timeout(time, handshake)
+                .await
+                .map_err(|_| timeout_error())??
+        } else {
+            handshake.await?
+        };
+        crate::tls::check(stream.get_ref().1)?;
+        self.stream = Stream::Secure(Box::new(stream));
+        Ok(self)
+    }
+
     pub(crate) fn local_addr(&self) -> Result<std::net::SocketAddr> {
         Ok(self.stream.local_addr()?)
     }
@@ -35,9 +168,21 @@ impl RpcClient {
         auth: Auth,
         timeout: Option<Duration>,
     ) -> Result<Self> {
-        let stream = connect_tcp_stream(addr, timeout).await?;
+        Self::connect_with_reserved_port(addr, auth, timeout, false).await
+    }
+
+    pub(crate) async fn connect_with_reserved_port<A: ToSocketAddrs>(
+        addr: A,
+        auth: Auth,
+        timeout: Option<Duration>,
+        reserved_port: bool,
+    ) -> Result<Self> {
+        let stream = connect_tcp_stream(addr, timeout, reserved_port).await?;
         stream.set_nodelay(true)?;
         Ok(Self {
+            #[cfg(feature = "tokio-tls")]
+            stream: stream.into(),
+            #[cfg(not(feature = "tokio-tls"))]
             stream,
             xid: default_stamp(),
             auth,
@@ -45,6 +190,10 @@ impl RpcClient {
             timeout,
             interrupted: false,
             gss: None,
+            #[cfg(feature = "ssv")]
+            ssv: None,
+            #[cfg(feature = "ssv")]
+            use_ssv: false,
         })
     }
 
@@ -68,10 +217,24 @@ impl RpcClient {
         if self.interrupted {
             return Err(Error::RpcConnectionInvalid);
         }
-        self.ensure_gss_context(program, version).await?;
+        #[cfg(feature = "ssv")]
+        let use_ssv = std::mem::take(&mut self.use_ssv);
+        #[cfg(not(feature = "ssv"))]
+        let use_ssv = false;
+        if !use_ssv {
+            self.ensure_gss_context(program, version).await?;
+        }
         let xid = self.next_xid();
-        let request = match &mut self.gss {
-            Some(gss) => gss.encode(xid, procedure, args)?,
+        #[cfg(feature = "ssv")]
+        let security = if use_ssv {
+            self.ssv.clone()
+        } else {
+            self.gss.clone()
+        };
+        #[cfg(not(feature = "ssv"))]
+        let security = self.gss.clone();
+        let request = match &security {
+            Some(gss) => gss.lock()?.encode(xid, procedure, args)?,
             None => encode_call(xid, program, version, procedure, &self.auth, args)?,
         };
         // This stays set if the future is cancelled during either await.
@@ -83,8 +246,8 @@ impl RpcClient {
             .read_record()
             .await
             .map_err(|err| Error::OutcomeUnknown(Box::new(err)))?;
-        let decoded = match &mut self.gss {
-            Some(gss) => gss.decode(xid, &reply),
+        let decoded = match &security {
+            Some(gss) => gss.lock()?.decode(xid, &reply),
             None => decode_reply(xid, &reply),
         };
         match decoded {
@@ -108,11 +271,10 @@ impl RpcClient {
         let Auth::Gss(config) = &self.auth else {
             return Ok(());
         };
-        if self
-            .gss
-            .as_ref()
-            .is_some_and(|gss| gss.matches(program, version))
-        {
+        if self.gss.as_ref().is_some_and(|gss| {
+            gss.lock()
+                .is_ok_and(|session| session.matches(program, version))
+        }) {
             return Ok(());
         }
         let config = config.clone();
@@ -140,24 +302,24 @@ impl RpcClient {
                 break;
             }
         }
-        self.gss = Some(negotiation.finish());
+        self.gss = Some(SharedSession::new(negotiation.finish()));
         self.interrupted = false;
         Ok(())
     }
 
     pub(crate) async fn destroy_gss_context(&mut self) -> Result<()> {
-        let Some(mut gss) = self.gss.take() else {
+        let Some(gss) = self.gss.take() else {
             return Ok(());
         };
         if self.interrupted {
             return Err(Error::RpcConnectionInvalid);
         }
         let xid = self.next_xid();
-        let request = gss.destroy(xid)?;
+        let request = gss.lock()?.destroy(xid)?;
         self.interrupted = true;
         self.write_record(&request).await?;
         let reply = self.read_record().await?;
-        gss.decode_destroy(xid, &reply)?;
+        gss.lock()?.decode_destroy(xid, &reply)?;
         self.interrupted = false;
         Ok(())
     }
@@ -231,18 +393,47 @@ impl RpcClient {
 async fn connect_tcp_stream<A: ToSocketAddrs>(
     addr: A,
     timeout: Option<Duration>,
+    reserved_port: bool,
 ) -> Result<TcpStream> {
+    let connect = async {
+        if !reserved_port {
+            return TcpStream::connect(addr).await;
+        }
+        let mut last_error = None;
+        for remote in ::tokio::net::lookup_host(addr).await? {
+            let result = async {
+                let socket = if remote.is_ipv4() {
+                    ::tokio::net::TcpSocket::new_v4()?
+                } else {
+                    ::tokio::net::TcpSocket::new_v6()?
+                };
+                crate::socket::bind_reserved_port(remote, |local| socket.bind(local))?;
+                socket.connect(remote).await
+            }
+            .await;
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "no socket address resolved",
+            )
+        }))
+    };
     if let Some(timeout) = timeout {
-        ::tokio::time::timeout(timeout, TcpStream::connect(addr))
+        ::tokio::time::timeout(timeout, connect)
             .await
             .map_err(|_| timeout_error())?
             .map_err(Error::from)
     } else {
-        TcpStream::connect(addr).await.map_err(Error::from)
+        connect.await.map_err(Error::from)
     }
 }
 
-async fn write_all(stream: &mut TcpStream, buf: &[u8], timeout: Option<Duration>) -> Result<()> {
+async fn write_all(stream: &mut Stream, buf: &[u8], timeout: Option<Duration>) -> Result<()> {
     if let Some(timeout) = timeout {
         ::tokio::time::timeout(timeout, stream.write_all(buf))
             .await
@@ -253,7 +444,7 @@ async fn write_all(stream: &mut TcpStream, buf: &[u8], timeout: Option<Duration>
     Ok(())
 }
 
-async fn flush(stream: &mut TcpStream, timeout: Option<Duration>) -> Result<()> {
+async fn flush(stream: &mut Stream, timeout: Option<Duration>) -> Result<()> {
     if let Some(timeout) = timeout {
         ::tokio::time::timeout(timeout, stream.flush())
             .await
@@ -264,11 +455,7 @@ async fn flush(stream: &mut TcpStream, timeout: Option<Duration>) -> Result<()> 
     Ok(())
 }
 
-async fn read_exact(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    timeout: Option<Duration>,
-) -> Result<()> {
+async fn read_exact(stream: &mut Stream, buf: &mut [u8], timeout: Option<Duration>) -> Result<()> {
     if let Some(timeout) = timeout {
         ::tokio::time::timeout(timeout, stream.read_exact(buf))
             .await

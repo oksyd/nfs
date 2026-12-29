@@ -1,4 +1,11 @@
 //! Kerberos interoperability tests against docker/kerberos (MIT KDC + Ganesha).
+//!
+//! Run the compiled test binary inside the disposable Kerberos container with
+//! `NFS_GSS_LIVE=1` to use its credential cache and system GSS library.
+//! See the Kerberos job in `.github/workflows/nfs-live.yml` for the setup.
+//! TCP covers krb5, krb5i and krb5p. Set `NFS_GSS_UDP_LIVE=1` only with a
+//! server that supports RPCSEC_GSS over UDP. The bundled Ganesha fixture
+//! rejects those requests.
 #![cfg(all(feature = "kerberos", any(feature = "blocking", feature = "tokio")))]
 
 use nfs::rpcsec_gss::{GssConfig, GssService};
