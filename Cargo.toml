@@ -1,6 +1,6 @@
 [package]
 name = "nfs"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.101.0"
 description = "Userspace NFS clients and an embeddable NFSv3/NFSv4.0/4.1/4.2 server."
